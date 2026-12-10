@@ -4359,6 +4359,15 @@ async def _p2_alarm_loop(app):
     """RADAR P2: alarmi i mbrëmjes + detektori i humbjes + zëri shqip.
     Kontrollon çdo 60s; vetë p2_bus.alarm_check filtron ditët/orët."""
     import p2_bus
+    # Vetë-test në nisje: provon leximin live ATD menjëherë pas deploy-it
+    # (log-u tregon numrin real të autobusëve; pa mesazh te admini).
+    try:
+        _vehicles = await asyncio.to_thread(p2_bus.fetch_vehicles)
+        log.info("RADAR P2 vetë-test: %d autobusë të lexuar, %d valid",
+                 len(_vehicles),
+                 len([v for v in _vehicles if v.get("valid")]))
+    except Exception:
+        log.exception("RADAR P2 vetë-test dështoi")
     while True:
         try:
             messages = await asyncio.to_thread(p2_bus.alarm_check)
