@@ -17,6 +17,7 @@ import re
 import urllib.request
 
 BASE = "https://bus.atd-grp.com"
+APP_ID = 36  # aplikacioni ATD ku jeton view-i P2
 VIEW_ID = 191  # P2
 
 # Pikat e hipjes se pronarit (lat, lng).
@@ -269,6 +270,18 @@ def fetch_vehicles():
     login = client.login(username, password)
     if isinstance(login, dict) and login.get("error"):
         raise RuntimeError("Login te ATD dështoi (kredencialet u refuzuan).")
+    # SHKAKU RRËNJËSOR (provar live 2026-12-10): pas login-it, sesioni
+    # server-side nuk ka aplikacion të zgjedhur dhe
+    # GetLatestUserDataByView kthen "Session application is not set.",
+    # që kodi i vjetër e kthente heshturazi në "asnjë autobus aktiv".
+    # Browser-i e zgjedh aplikacionin (appid=36) dhe e ruan në cookie-n
+    # FransonApplicationID; e njëjta gjë bëhet këtu para leximit.
+    client.jar.set_cookie(http.cookiejar.Cookie(
+        version=0, name="FransonApplicationID", value=str(APP_ID),
+        port=None, port_specified=False, domain="bus.atd-grp.com",
+        domain_specified=True, domain_initial_dot=False, path="/",
+        path_specified=True, secure=True, expires=None, discard=True,
+        comment=None, comment_url=None, rest={}, rfc2109=False))
     # Diagnostikë e sigurt (vetëm numra/status, kurrë kredenciale):
     # pa të, çdo gabim i thirrjes së pozicioneve dukej si "0 autobusë".
     try:
