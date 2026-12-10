@@ -4398,11 +4398,11 @@ async def _p2_alarm_loop(app):
     while True:
         try:
             messages = await asyncio.to_thread(p2_bus.alarm_check)
-            for text, voice_text in messages:
+            for text, voice_text, target_key in messages:
                 await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
                 try:
                     png = await asyncio.to_thread(
-                        p2_bus.render_map_png, "lakeview")
+                        p2_bus.render_map_png, target_key)
                     await app.bot.send_photo(ADMIN_ID, photo=io.BytesIO(png))
                 except Exception:
                     log.exception("RADAR P2 alarm map failed")
@@ -4410,9 +4410,66 @@ async def _p2_alarm_loop(app):
                 if audio:
                     await app.bot.send_voice(
                         ADMIN_ID, voice=io.BytesIO(audio))
+            weekly = await asyncio.to_thread(p2_bus.weekly_report_due)
+            if weekly:
+                await app.bot.send_message(ADMIN_ID, weekly, parse_mode="HTML")
         except Exception:
             log.exception("RADAR P2 alarm loop failed")
         await asyncio.sleep(60)
+
+
+P2_KB = ReplyKeyboardMarkup(
+    [["🚌 Banka", "🚌 Lake View"],
+     ["🗺 Harta live", "🧠 Raporti javor"],
+     ["📍 Ku jam unë"]],
+    resize_keyboard=True,
+)
+
+
+async def cmd_p2menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    await update.message.reply_text(
+        "🚌 <b>RADAR P2</b> — zgjidh me buton, ose dërgo vendndodhjen tënde "
+        "dhe të them autobusin më të afërt për pikën ku je.",
+        parse_mode="HTML", reply_markup=P2_KB)
+
+
+async def p2_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    label = (update.message.text or "").strip()
+    if label == "🚌 Banka":
+        await _p2_report(update, "banka")
+    elif label == "🚌 Lake View":
+        await _p2_report(update, "lakeview")
+    elif label == "🗺 Harta live":
+        await cmd_harta(update, context)
+    elif label == "🧠 Raporti javor":
+        await cmd_p2raport(update, context)
+    elif label == "📍 Ku jam unë":
+        await update.message.reply_text(
+            "📍 Dërgo vendndodhjen tënde (attach → Location) dhe të them "
+            "autobusin më të afërt për pikën ku je.")
+
+
+async def p2_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    loc = update.message.location
+    if not loc:
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(
+            p2_bus.report_at, loc.latitude, loc.longitude)
+    except p2_bus.NotConfigured as exc:
+        text = f"🚌 RADAR P2: {exc}"
+    except Exception:
+        log.exception("RADAR P2 location failed")
+        text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML")
 
 def build_app():
     if not TOKEN:
@@ -4453,6 +4510,11 @@ def build_app():
     app.add_handler(CommandHandler("p2", cmd_p2))  # RADAR P2
     app.add_handler(CommandHandler("p2raport", cmd_p2raport))  # RADAR P2
     app.add_handler(CommandHandler("harta", cmd_harta))  # RADAR P2
+    app.add_handler(CommandHandler("p2menu", cmd_p2menu))  # RADAR P2
+    app.add_handler(MessageHandler(
+        filters.Regex(r"^(🚌 Banka|🚌 Lake View|🗺 Harta live|🧠 Raporti javor|📍 Ku jam unë)$"),
+        p2_button))  # RADAR P2 butonat
+    app.add_handler(MessageHandler(filters.LOCATION, p2_location))  # RADAR P2
     app.add_handler(CommandHandler("marreveshje", adm_agreement))   # paketa 3
     app.add_handler(CommandHandler("orari", adm_work_hours))        # paketa 3
     app.add_handler(CommandHandler("orari_fundjave", adm_work_weekend))

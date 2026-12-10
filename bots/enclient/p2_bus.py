@@ -542,61 +542,112 @@ def weekly_report():
 
 
 def alarm_check(now=None):
-    """Alarmi i mbrëmjes + detektori i humbjes. Kthen lista mesazhesh
-    (tekst, zë) për adminin; bosh kur nuk ka asgjë për të raportuar.
-    Vetëm e hënë–e premte, 17:00–18:30 Europe/Tirane."""
+    """Alarmet automatike + detektori i humbjes. Kthen lista mesazhesh
+    (tekst, zë, target_key) për adminin. Vetëm e hënë–e premte:
+    mëngjes 07:20–08:30 te Banka (çdo drejtim që i afrohet),
+    mbrëmje 17:00–18:30 te Lake View (vetëm drejt qendrës)."""
     now = now or _dt.datetime.now(_TZ)
     if now.weekday() >= 5:
         return []
     minutes = now.hour * 60 + now.minute
-    if not (17 * 60 <= minutes <= 18 * 60 + 30):
+    if 7 * 60 + 20 <= minutes <= 8 * 60 + 30:
+        target_key, north_only = "banka", False
+    elif 17 * 60 <= minutes <= 18 * 60 + 30:
+        target_key, north_only = "lakeview", True
+    else:
         return []
-    target = TARGETS["lakeview"]
+    target = TARGETS[target_key]
     target_progress, _z, _v, _t = _segment_progress(target["lat"], target["lng"])
     vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     record_observations(vehicles, now)
     state = _load_state()
     today = now.date().isoformat()
     if state.get("day") != today:
-        state = {"day": today, "alerted": [], "missed": [], "seen_eta": {}}
+        state = {"day": today}
+    slot = state.setdefault(target_key, {"alerted": [], "missed": [], "seen_eta": {}})
     messages = []
-    north = [v for v in vehicles if v.get("northbound")]
+    pool = [v for v in vehicles if v.get("northbound")] if north_only else vehicles
     approaching = sorted(
-        [v for v in north if v["progress_km"] <= target_progress + 0.15],
+        [v for v in pool if _approaching(v, target_progress)],
         key=lambda v: _eta_minutes(v, target_progress))
     for v in approaching:
-        state["seen_eta"][v["name"]] = _eta_minutes(v, target_progress)
+        slot["seen_eta"][v["name"]] = _eta_minutes(v, target_progress)
     for v in approaching[:1]:  # alarm vetem per autobusin me te afert
         eta = _eta_minutes(v, target_progress)
-        if eta <= 10 and v["name"] not in state["alerted"]:
-            state["alerted"].append(v["name"])
+        if eta <= 10 and v["name"] not in slot["alerted"]:
+            slot["alerted"].append(v["name"])
             nxt = ""
             others = [x for x in approaching if x["name"] != v["name"]]
             if others:
                 nxt = (f"\n⏭ Tjetri pas tij: {_esc(others[0]['name'])} "
                        f"~{_eta_minutes(others[0], target_progress):.0f} min.")
             messages.append((
-                f"🚌 <b>RADAR P2 — Lake View</b>\n"
+                f"🚌 <b>RADAR P2 — {target['label']}</b>\n"
                 f"Autobusi yt <b>{_esc(v['name'])}</b> është te {v['zone']}, "
-                f"vlerësim ~{eta:.0f} min larg. Dil drejt stacionit.{nxt}",
-                f"Autobusi është rreth {eta:.0f} minuta larg Lake View. Dil tani."))
+                f"vlerësim ~{eta:.0f} min larg; {_sentence(v)}. "
+                f"Dil drejt stacionit.{nxt}",
+                f"Autobusi është rreth {eta:.0f} minuta larg {target['label']}. Dil tani.",
+                target_key))
     # Detektori i humbjes: autobusi qe ishte afer kaloi piken.
-    for v in north:
-        if (v["progress_km"] > target_progress + 0.35
-                and v["name"] in state.get("seen_eta", {})
-                and v["name"] not in state["missed"]):
-            state["missed"].append(v["name"])
-            nxt_txt = "Asnjë autobus tjetër drejt qendrës nuk shihet tani."
+    for v in pool:
+        passed = (v["progress_km"] > target_progress + 0.35 if v.get("northbound")
+                  else v["progress_km"] < target_progress - 0.35)
+        if (passed and v["name"] in slot.get("seen_eta", {})
+                and v["name"] not in slot["missed"]):
+            slot["missed"].append(v["name"])
+            nxt_txt = "Asnjë autobus tjetër nuk shihet tani drejt pikës tënde."
             if approaching:
                 nxt_txt = (f"Tjetri: <b>{_esc(approaching[0]['name'])}</b> te "
                            f"{approaching[0]['zone']}, vlerësim "
                            f"~{_eta_minutes(approaching[0], target_progress):.0f} min.")
             messages.append((
-                f"⚠️ <b>RADAR P2:</b> autobusi {_esc(v['name'])} kaloi Lake View. "
-                f"{nxt_txt}",
-                "Autobusi kaloi Lake View. Kontrollo mesazhin për autobusin tjetër."))
+                f"⚠️ <b>RADAR P2:</b> autobusi {_esc(v['name'])} kaloi "
+                f"{target['label']}. {nxt_txt}",
+                f"Autobusi kaloi {target['label']}. Kontrollo mesazhin për autobusin tjetër.",
+                target_key))
     _save_state(state)
     return messages
+
+
+def weekly_report_due(now=None):
+    """E premte 18:00: raporti javor automatik, një herë në javë."""
+    now = now or _dt.datetime.now(_TZ)
+    if now.weekday() != 4 or not (18 * 60 <= now.hour * 60 + now.minute <= 18 * 60 + 30):
+        return None
+    state = _load_state()
+    week = now.strftime("%G-W%V")
+    if state.get("weekly_sent") == week:
+        return None
+    state["weekly_sent"] = week
+    _save_state(state)
+    return weekly_report()
+
+
+def report_at(lat, lng):
+    """Ku jam unë: autobusi më i afërt për pikën ku është pronari."""
+    progress, zone, _vec, _total = _segment_progress(lat, lng)
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    record_observations(vehicles)
+    if not vehicles:
+        return "🚌 RADAR P2: asnjë autobus aktiv nuk u lexua tani."
+    approaching = sorted(
+        [v for v in vehicles if _approaching(v, progress)],
+        key=lambda v: _eta_minutes(v, progress))
+    lines = [f"📍 <b>Ti je afër zonës: {zone}</b>"]
+    if approaching:
+        first = approaching[0]
+        lines.append(
+            f"⏭ <b>Autobusi më i afërt:</b> {_esc(first['name'])} · {first['zone']} · "
+            f"vlerësim ~{_eta_minutes(first, progress):.0f} min; {_sentence(first)}.")
+        if len(approaching) > 1:
+            nxt = approaching[1]
+            lines.append(
+                f"⏭ <b>Tjetri pas tij:</b> {_esc(nxt['name'])} · {nxt['zone']} · "
+                f"vlerësim ~{_eta_minutes(nxt, progress):.0f} min; {_sentence(nxt)}.")
+    else:
+        lines.append("⏭ Asnjë autobus nuk po i afrohet pikës tënde tani.")
+    lines.append("<i>Vlerësime nga pozicioni live; ATD nuk jep ETA zyrtare.</i>")
+    return "\n".join(lines)
 
 
 async def synthesize_voice(text):
@@ -612,6 +663,53 @@ async def synthesize_voice(text):
     except Exception:
         return None
 
+
+
+def _osm_background(W, H, min_lat, max_lat, min_lng, max_lng, top, bottom, left, right):
+    """Sfondi me rrugët reale të Tiranës (OpenStreetMap), i errësuar.
+    Kthen Image ose None nëse tiles nuk merren (harta vizatohet pa sfond)."""
+    try:
+        import io as _io
+        import urllib.request as _urlreq
+        from PIL import Image, ImageEnhance
+
+        def tile_xy(lat, lng, z):
+            n = 2 ** z
+            x = (lng + 180.0) / 360.0 * n
+            lat_r = math.radians(lat)
+            y = (1.0 - math.log(math.tan(lat_r) + 1 / math.cos(lat_r)) / math.pi) / 2.0 * n
+            return x, y
+
+        z = 14
+        x0, y1 = tile_xy(min_lat, min_lng, z)
+        x1, y0 = tile_xy(max_lat, max_lng, z)
+        tx0, tx1 = int(math.floor(x0)), int(math.floor(x1))
+        ty0, ty1 = int(math.floor(y0)), int(math.floor(y1))
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 24:
+            return None
+        canvas = Image.new("RGB", ((tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256))
+        for tx in range(tx0, tx1 + 1):
+            for ty in range(ty0, ty1 + 1):
+                url = f"https://tile.openstreetmap.org/{z}/{tx}/{ty}.png"
+                req = _urlreq.Request(url, headers={
+                    "User-Agent": "RADAR-P2-ErionNezha/1.0 (personal bus map)"})
+                with _urlreq.urlopen(req, timeout=10) as resp:
+                    tile = Image.open(_io.BytesIO(resp.read())).convert("RGB")
+                canvas.paste(tile, ((tx - tx0) * 256, (ty - ty0) * 256))
+        # preje canvas-in te kufijtë e hartës dhe shkallëzoje te zona e vizatimit
+        px0 = (x0 - tx0) * 256
+        px1 = (x1 - tx0) * 256
+        py0 = (y0 - ty0) * 256
+        py1 = (y1 - ty0) * 256
+        cropped = canvas.crop((int(px0), int(py0), int(px1), int(py1)))
+        cropped = cropped.resize((right - left, bottom - top))
+        cropped = ImageEnhance.Brightness(cropped).enhance(0.45)
+        cropped = ImageEnhance.Color(cropped).enhance(0.55)
+        base = Image.new("RGB", (W, H), (10, 10, 14))
+        base.paste(cropped, (left, top))
+        return base
+    except Exception:
+        return None
 
 def render_map_png(target_key=None, vehicles=None):
     """Harta e thjeshtuar ne kohe reale: korridori i verifikuar + pozicionet
@@ -629,6 +727,7 @@ def render_map_png(target_key=None, vehicles=None):
     W, H = 1080, 1400
     img = Image.new("RGB", (W, H), (10, 10, 14))
     draw = ImageDraw.Draw(img)
+    _bg_pending = True
 
     def font(size, bold=False):
         paths = [
@@ -670,6 +769,14 @@ def render_map_png(target_key=None, vehicles=None):
     min_lng = min(p[1] for p in points) - 0.006
     max_lng = max(p[1] for p in points) + 0.006
     top, bottom, left, right = 170, H - 190, 90, W - 90
+    _bg = _osm_background(W, H, min_lat, max_lat, min_lng, max_lng,
+                          top, bottom, left, right)
+    if _bg is not None:
+        # ruaj titullin e vizatuar mbi sfond
+        _header = img.crop((0, 0, W, 160))
+        img = _bg
+        img.paste(_header, (0, 0))
+        draw = ImageDraw.Draw(img)
 
     def xy(lat, lng):
         x = left + (lng - min_lng) / (max_lng - min_lng) * (right - left)
@@ -725,7 +832,8 @@ def render_map_png(target_key=None, vehicles=None):
     draw.text((48, H - 90),
               "Linja e artë: korridori i verifikuar P2. Pikat: pozicioni i saktë live.",
               font=font(25), fill=muted)
-    draw.text((48, H - 52), "Krijuar nga Erion Nezha", font=font(25), fill=gold)
+    draw.text((48, H - 52), "Krijuar nga Erion Nezha · Rrugët © OpenStreetMap",
+              font=font(25), fill=gold)
 
     buf = _io.BytesIO()
     img.save(buf, format="PNG")
