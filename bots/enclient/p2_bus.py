@@ -898,9 +898,11 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
     red = (231, 76, 60)
 
     now = _dt.datetime.now(_TZ)
-    draw.text((48, 36), "RADAR P2 — harta live", font=font(46, True), fill=gold)
-    draw.text((48, 96), f"Pozicione reale nga ATD · {now:%d.%m.%Y %H:%M:%S}",
-              font=font(28), fill=muted)
+    draw.text((48, 34), "◆ RADAR P2", font=font(52, True), fill=gold)
+    draw.text((430, 48), "HARTA LIVE", font=font(34, True), fill=white)
+    draw.line([(48, 138), (W - 48, 138)], fill=gold, width=3)
+    draw.text((48, 100), f"Pozicione reale nga ATD · {now:%d.%m.%Y %H:%M:%S}",
+              font=font(27), fill=muted)
     # shigjeta e veriut
     draw.polygon([(W - 90, 40), (W - 70, 95), (W - 110, 95)], fill=gold)
     draw.text((W - 102, 100), "V", font=font(30, True), fill=gold)
@@ -931,10 +933,19 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         y = bottom - (lat - min_lat) / (max_lat - min_lat) * (bottom - top)
         return x, y
 
-    # korridori
+    # korridori me glow premium
     corridor_xy = [xy(lat, lng) for _n, lat, lng in CORRIDOR]
+    from PIL import Image as _Img, ImageDraw as _Draw, ImageFilter as _Filter
+    glow = _Img.new("RGBA", (W, H), (0, 0, 0, 0))
+    _Draw.Draw(glow).line(corridor_xy, fill=(212, 175, 55, 160), width=26,
+                          joint="curve")
+    img.paste(_Img.alpha_composite(img.convert("RGBA"),
+                                  glow.filter(_Filter.GaussianBlur(14))).convert("RGB"),
+              (0, 0))
+    draw = ImageDraw.Draw(img)
     draw.line(corridor_xy, fill=(90, 75, 30), width=16, joint="curve")
     draw.line(corridor_xy, fill=gold, width=6, joint="curve")
+    draw.line(corridor_xy, fill=(255, 236, 170), width=2, joint="curve")
     for name, lat, lng in ZONES:
         x, y = xy(lat, lng)
         draw.ellipse([x - 9, y - 9, x + 9, y + 9], fill=white, outline=gold, width=3)
@@ -949,8 +960,12 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         x, y = xy(plat, plng)
         draw.ellipse([x - 26, y - 26, x + 26, y + 26], outline=red, width=6)
         draw.ellipse([x - 8, y - 8, x + 8, y + 8], fill=red)
-        draw.rectangle([x + 32, y - 40, x + 300, y + 2], fill=(10, 10, 14))
-        draw.text((x + 40, y - 36), "TI JE KËTU", font=font(30, True), fill=red)
+        for ring_r, ring_w in ((120, 2), (80, 2), (46, 3)):
+            draw.ellipse([x - ring_r, y - ring_r, x + ring_r, y + ring_r],
+                         outline=(231, 76, 60), width=ring_w)
+        draw.rounded_rectangle([x + 32, y - 42, x + 310, y + 4], radius=14,
+                               fill=(20, 8, 8), outline=red, width=2)
+        draw.text((x + 48, y - 34), "TI JE KËTU", font=font(30, True), fill=red)
 
     # autobuset: pozicion i sakte live
     _label_ys = []
@@ -959,6 +974,7 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         speed = v.get("speed")
         stopped = not (isinstance(speed, (int, float)) and speed >= 2)
         color = grey if stopped else (green if v.get("northbound") else orange)
+        draw.ellipse([x - 27, y - 27, x + 27, y + 27], outline=color, width=3)
         draw.ellipse([x - 20, y - 20, x + 20, y + 20], fill=color,
                      outline=(10, 10, 14), width=4)
         arrow = "↑" if v.get("northbound") else "↓"
@@ -973,12 +989,15 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         _label_ys.append(ly)
         y = ly
         bbox = draw.textbbox((lx, y), label, font=font(26, True), anchor="lm")
-        draw.rectangle([bbox[0] - 8, bbox[1] - 4, bbox[2] + 8, bbox[3] + 4],
-                       fill=(10, 10, 14))
+        draw.rounded_rectangle(
+            [bbox[0] - 12, bbox[1] - 7, bbox[2] + 12, bbox[3] + 7],
+            radius=16, fill=(12, 12, 16), outline=color, width=2)
         draw.text((lx, y), label, font=font(26, True), fill=color, anchor="lm")
 
     # legenda
-    ly = H - 150
+    draw.rounded_rectangle([32, H - 178, W - 32, H - 108], radius=20,
+                           fill=(16, 16, 22), outline=(90, 75, 30), width=2)
+    ly = H - 158
     for i, (color, label) in enumerate([
             (green, "drejt qendrës (veri)"), (orange, "drejt Lundrës/TEG (jug)"),
             (grey, "ndalur")]):
