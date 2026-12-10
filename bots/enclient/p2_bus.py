@@ -42,7 +42,18 @@ def parse_json_rpc(text):
     start = text.find("{")
     if start < 0:
         raise ValueError("Pergjigja e ATD nuk permban JSON.")
-    obj, _end = json.JSONDecoder().raw_decode(text[start:])
+    # Përgjigja është JS literal (browser-i e vlerëson me eval), jo JSON
+    # i pastër: përveç new Date(...), mund të ketë undefined/NaN/Infinity.
+    text = re.sub(r"\bundefined\b", "null", text)
+    text = re.sub(r"\bNaN\b", "null", text)
+    text = re.sub(r"-?\bInfinity\b", "null", text)
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError as exc:
+        snippet = text[start + max(0, exc.pos - 120):start + exc.pos + 120]
+        print(f"[RADAR P2] parse dështoi në char {exc.pos}: ...{snippet}...",
+              flush=True)
+        raise
     return obj
 
 
