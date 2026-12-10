@@ -3521,6 +3521,7 @@ async def _reminder_loop(app):
 async def post_init(app):
     """Regjistrohet në build_app: nis detyrën e kujtesave në sfond."""
     task = asyncio.create_task(_reminder_loop(app))
+    asyncio.create_task(_p2_alarm_loop(app))  # RADAR P2 alarmi i mbrëmjes
     try:
         app.bot_data["reminder_task"] = task
     except Exception:
@@ -4330,6 +4331,47 @@ async def cmd_lakeview(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _p2_report(update, "lakeview")
 
 
+async def cmd_p2(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(p2_bus.report_line)
+    except p2_bus.NotConfigured as exc:
+        text = f"🚌 RADAR P2: {exc}"
+    except Exception:
+        log.exception("RADAR P2 /p2 failed")
+        text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def cmd_p2raport(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    text = await _asyncio.to_thread(p2_bus.weekly_report)
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def _p2_alarm_loop(app):
+    """RADAR P2: alarmi i mbrëmjes + detektori i humbjes + zëri shqip.
+    Kontrollon çdo 60s; vetë p2_bus.alarm_check filtron ditët/orët."""
+    import p2_bus
+    while True:
+        try:
+            messages = await asyncio.to_thread(p2_bus.alarm_check)
+            for text, voice_text in messages:
+                await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+                audio = await p2_bus.synthesize_voice(voice_text)
+                if audio:
+                    await app.bot.send_voice(
+                        ADMIN_ID, voice=io.BytesIO(audio))
+        except Exception:
+            log.exception("RADAR P2 alarm loop failed")
+        await asyncio.sleep(60)
+
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
@@ -4366,6 +4408,8 @@ def build_app():
     app.add_handler(CommandHandler("raport", adm_report))
     app.add_handler(CommandHandler("banka", cmd_banka))  # RADAR P2
     app.add_handler(CommandHandler("lakeview", cmd_lakeview))  # RADAR P2
+    app.add_handler(CommandHandler("p2", cmd_p2))  # RADAR P2
+    app.add_handler(CommandHandler("p2raport", cmd_p2raport))  # RADAR P2
     app.add_handler(CommandHandler("marreveshje", adm_agreement))   # paketa 3
     app.add_handler(CommandHandler("orari", adm_work_hours))        # paketa 3
     app.add_handler(CommandHandler("orari_fundjave", adm_work_weekend))

@@ -330,3 +330,198 @@ def report(target_key):
         "<i>Pozicionet janë live nga ATD; zonat dhe minutat janë vlerësime "
         "nga korridori i verifikuar — ATD nuk jep ndalesa as ETA zyrtare.</i>")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- v3: te gjitha
+import datetime as _dt
+import pathlib as _pathlib
+
+try:
+    from zoneinfo import ZoneInfo as _ZoneInfo
+    _TZ = _ZoneInfo("Europe/Tirane")
+except Exception:  # pragma: no cover
+    _TZ = _dt.timezone.utc
+
+
+def _state_path():
+    base = os.environ.get("ENCLIENT_DATA")
+    folder = _pathlib.Path(base).parent if base else _pathlib.Path(__file__).parent
+    return folder / "p2_state.json"
+
+
+def _obs_path():
+    base = os.environ.get("ENCLIENT_DATA")
+    folder = _pathlib.Path(base).parent if base else _pathlib.Path(__file__).parent
+    return folder / "p2_observations.jsonl"
+
+
+def _load_state():
+    try:
+        return json.loads(_state_path().read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_state(state):
+    try:
+        _state_path().write_text(json.dumps(state), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def record_observations(vehicles, now=None):
+    """Regjistron pozicionet per trurin qe meson (maks ~5000 rreshta)."""
+    now = now or _dt.datetime.now(_TZ)
+    try:
+        path = _obs_path()
+        with path.open("a", encoding="utf-8") as fh:
+            for v in vehicles:
+                fh.write(json.dumps({
+                    "ts": now.isoformat(), "name": v["name"],
+                    "zone": v.get("zone"), "progress_km": round(v.get("progress_km", 0), 3),
+                    "speed": v.get("speed"), "northbound": v.get("northbound"),
+                }, ensure_ascii=False) + "\n")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if len(lines) > 5000:
+            path.write_text("\n".join(lines[-5000:]) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def report_line():
+    """Komanda /p2: linja e plote pa pike hipjeje."""
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+    record_observations(vehicles)
+    if not vehicles:
+        return "🚌 RADAR P2: asnjë autobus aktiv nuk u lexua tani."
+    lines = ["🚌 <b>RADAR P2 — linja e plotë (jug → veri)</b>"]
+    by_zone = {}
+    for v in sorted(vehicles, key=lambda x: x["progress_km"]):
+        by_zone.setdefault(v["zone"], []).append(v)
+    for zone_name, _lat, _lng in CORRIDOR:
+        lines.append(f"<b>{zone_name}</b>")
+        zone_buses = by_zone.get(zone_name, [])
+        if not zone_buses:
+            lines.append("   · —")
+        for v in zone_buses:
+            lines.append(f"   🚌 {_esc(v['name'])} · {_direction(v)} · {_status(v)}")
+    lines.append("")
+    lines.append("<i>Pozicione live nga ATD; zonat janë vlerësime nga korridori i verifikuar.</i>")
+    return "\n".join(lines)
+
+
+def weekly_report():
+    """Raporti i trurit qe meson nga vëzhgimet e regjistruara."""
+    path = _obs_path()
+    if not path.exists():
+        return ("🧠 <b>RADAR P2 — truri që mëson</b>\nEnde asnjë vëzhgim i "
+                "regjistruar. Regjistrimi nis me alarmin e mbrëmjes dhe komandat /p2.")
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    if not rows:
+        return "🧠 RADAR P2: regjistri është bosh ende."
+    buses = sorted({r["name"] for r in rows})
+    days = sorted({r["ts"][:10] for r in rows})
+    # Koha mesatare Sauk -> Lake View per autobus/dite nga kalimet e zonave.
+    durations = []
+    by_key = {}
+    for r in rows:
+        by_key.setdefault((r["ts"][:10], r["name"]), []).append(r)
+    for (_day, _name), items in by_key.items():
+        items.sort(key=lambda x: x["ts"])
+        sauk = next((x for x in items if x["zone"] == "Sauk"), None)
+        lake = next((x for x in items if x["zone"] == "Lake View"
+                     and sauk and x["ts"] > sauk["ts"]), None)
+        if sauk and lake:
+            t0 = _dt.datetime.fromisoformat(sauk["ts"])
+            t1 = _dt.datetime.fromisoformat(lake["ts"])
+            mins = (t1 - t0).total_seconds() / 60.0
+            if 2 <= mins <= 60:
+                durations.append(mins)
+    lines = ["🧠 <b>RADAR P2 — raporti javor</b>",
+             f"📅 Ditë të vëzhguara: {len(days)} ({days[0]} → {days[-1]})",
+             f"🚌 Autobusë të parë: {len(buses)}",
+             f"📍 Vëzhgime të regjistruara: {len(rows)}"]
+    if durations:
+        avg = sum(durations) / len(durations)
+        lines.append(f"⏱ Sauk → Lake View: mesatarisht ~{avg:.0f} min "
+                     f"({len(durations)} udhëtime të matura)")
+    else:
+        lines.append("⏱ Sauk → Lake View: ende pa udhëtim të plotë të matur.")
+    return "\n".join(lines)
+
+
+def alarm_check(now=None):
+    """Alarmi i mbrëmjes + detektori i humbjes. Kthen lista mesazhesh
+    (tekst, zë) për adminin; bosh kur nuk ka asgjë për të raportuar.
+    Vetëm e hënë–e premte, 17:00–18:30 Europe/Tirane."""
+    now = now or _dt.datetime.now(_TZ)
+    if now.weekday() >= 5:
+        return []
+    minutes = now.hour * 60 + now.minute
+    if not (17 * 60 <= minutes <= 18 * 60 + 30):
+        return []
+    target = TARGETS["lakeview"]
+    target_progress, _z, _v, _t = _segment_progress(target["lat"], target["lng"])
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+    record_observations(vehicles, now)
+    state = _load_state()
+    today = now.date().isoformat()
+    if state.get("day") != today:
+        state = {"day": today, "alerted": [], "missed": [], "seen_eta": {}}
+    messages = []
+    north = [v for v in vehicles if v.get("northbound")]
+    approaching = sorted(
+        [v for v in north if v["progress_km"] <= target_progress + 0.15],
+        key=lambda v: _eta_minutes(v, target_progress))
+    for v in approaching:
+        state["seen_eta"][v["name"]] = _eta_minutes(v, target_progress)
+    for v in approaching[:1]:  # alarm vetem per autobusin me te afert
+        eta = _eta_minutes(v, target_progress)
+        if eta <= 10 and v["name"] not in state["alerted"]:
+            state["alerted"].append(v["name"])
+            nxt = ""
+            others = [x for x in approaching if x["name"] != v["name"]]
+            if others:
+                nxt = (f"\n⏭ Tjetri pas tij: {_esc(others[0]['name'])} "
+                       f"~{_eta_minutes(others[0], target_progress):.0f} min.")
+            messages.append((
+                f"🚌 <b>RADAR P2 — Lake View</b>\n"
+                f"Autobusi yt <b>{_esc(v['name'])}</b> është te {v['zone']}, "
+                f"vlerësim ~{eta:.0f} min larg. Dil drejt stacionit.{nxt}",
+                f"Autobusi është rreth {eta:.0f} minuta larg Lake View. Dil tani."))
+    # Detektori i humbjes: autobusi qe ishte afer kaloi piken.
+    for v in north:
+        if (v["progress_km"] > target_progress + 0.35
+                and v["name"] in state.get("seen_eta", {})
+                and v["name"] not in state["missed"]):
+            state["missed"].append(v["name"])
+            nxt_txt = "Asnjë autobus tjetër drejt qendrës nuk shihet tani."
+            if approaching:
+                nxt_txt = (f"Tjetri: <b>{_esc(approaching[0]['name'])}</b> te "
+                           f"{approaching[0]['zone']}, vlerësim "
+                           f"~{_eta_minutes(approaching[0], target_progress):.0f} min.")
+            messages.append((
+                f"⚠️ <b>RADAR P2:</b> autobusi {_esc(v['name'])} kaloi Lake View. "
+                f"{nxt_txt}",
+                "Autobusi kaloi Lake View. Kontrollo mesazhin për autobusin tjetër."))
+    _save_state(state)
+    return messages
+
+
+async def synthesize_voice(text):
+    """Mesazh zanor shqip (edge-tts, sq-AL-AnilaNeural). Kthen bytes ose None."""
+    try:
+        import edge_tts
+        communicate = edge_tts.Communicate(text, "sq-AL-AnilaNeural")
+        audio = b""
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio += chunk["data"]
+        return audio or None
+    except Exception:
+        return None
