@@ -3520,6 +3520,9 @@ async def _reminder_loop(app):
 
 async def post_init(app):
     """Regjistrohet në build_app: nis detyrën e kujtesave në sfond."""
+    if app.bot_data.get("_post_init_done"):
+        return
+    app.bot_data["_post_init_done"] = True
     task = asyncio.create_task(_reminder_loop(app))
     asyncio.create_task(_p2_alarm_loop(app))  # RADAR P2 alarmi i mbrëmjes
     try:
@@ -4457,6 +4460,13 @@ def build_app():
         filters.ALL & ~filters.COMMAND & ~filters.TEXT, media_dispatch))
     # detyra në sfond: kujtesat e konsultave + skadimet e aksesit (F2/F3)
     app.post_init = post_init
+    # Supervisor-i në Render thërret initialize()+start() manualisht, ku
+    # PTB nuk e ekzekuton post_init (vetëm run_polling/run_webhook e bëjnë).
+    # Pa këtë, alarmi RADAR P2 dhe kujtesat nuk nisnin kurrë live.
+    try:
+        asyncio.get_running_loop().create_task(post_init(app))
+    except RuntimeError:
+        pass  # polling lokal: post_init thirret nga run_polling
 
     log.info("EN Private Clients Bot u ndez (admin %s).", ADMIN_ID)
     return app
