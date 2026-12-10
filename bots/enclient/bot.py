@@ -4399,6 +4399,9 @@ async def _p2_alarm_loop(app):
         try:
             messages = await asyncio.to_thread(p2_bus.alarm_check)
             for text, voice_text, target_key in messages:
+                weather = await asyncio.to_thread(p2_bus.weather_text)
+                if weather:
+                    text = text + "\n" + weather
                 await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
                 try:
                     png = await asyncio.to_thread(
@@ -4429,10 +4432,16 @@ P2_KB = ReplyKeyboardMarkup(
 async def cmd_p2menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user):
         return
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
     await update.message.reply_text(
         "🚌 <b>RADAR P2</b> — zgjidh me buton, ose dërgo vendndodhjen tënde "
         "dhe të them autobusin më të afërt për pikën ku je.",
         parse_mode="HTML", reply_markup=P2_KB)
+    await update.message.reply_text(
+        "◆ Mini-app premium:",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+            "◆ RADAR P2 Premium",
+            web_app=WebAppInfo(url="https://radar-p2-live.netlify.app"))]]))
 
 
 async def p2_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4480,6 +4489,90 @@ async def p2_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.reply_text(text, parse_mode="HTML")
 
 
+
+async def cmd_leviz(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /leviz — animacioni i hartes live."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        gif = await _asyncio.to_thread(p2_bus.render_gif)
+        await update.message.reply_animation(
+            animation=io.BytesIO(gif),
+            caption="🚌 RADAR P2 — autobusët në lëvizje (pozicione live).")
+    except Exception:
+        log.exception("RADAR P2 /leviz failed")
+        await update.message.reply_text(
+            "🚌 RADAR P2: animacioni dështoi tani, provo sërish pas pak.")
+
+
+async def cmd_live(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /live — harta qe perditesohet vete cdo 30s per 10 minuta."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        png = await _asyncio.to_thread(p2_bus.render_map_png)
+        msg = await update.message.reply_photo(
+            photo=io.BytesIO(png),
+            caption="🚌 RADAR P2 LIVE — përditësohet vetë çdo 30 sekonda.")
+    except Exception:
+        log.exception("RADAR P2 /live failed")
+        await update.message.reply_text(
+            "🚌 RADAR P2: harta live dështoi tani, provo sërish pas pak.")
+        return
+
+    async def _refresh():
+        from telegram import InputMediaPhoto
+        for _ in range(20):
+            await _asyncio.sleep(30)
+            try:
+                new_png = await _asyncio.to_thread(p2_bus.render_map_png)
+                await msg.edit_media(InputMediaPhoto(
+                    media=io.BytesIO(new_png),
+                    caption="🚌 RADAR P2 LIVE — përditësohet vetë çdo 30 sekonda."))
+            except Exception:
+                log.exception("RADAR P2 live refresh failed")
+                break
+
+    _asyncio.create_task(_refresh())
+
+
+async def cmd_grafiku(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    target = "banka" if (context.args and context.args[0].lower() == "banka") else "lakeview"
+    try:
+        png = await _asyncio.to_thread(p2_bus.render_eta_chart, target)
+        await update.message.reply_photo(photo=io.BytesIO(png))
+    except Exception:
+        log.exception("RADAR P2 /grafiku failed")
+        await update.message.reply_text(
+            "🚌 RADAR P2: grafiku dështoi tani, provo sërish pas pak.")
+
+
+async def cmd_linija(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /linja <viewid> — linje tjeter e ATD."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "Përdorimi: /linja <viewid> — numri viewid nga URL-ja e hartës "
+            "ATD të asaj linje (p.sh. P2 është 191).")
+        return
+    try:
+        text = await _asyncio.to_thread(p2_bus.report_view, int(context.args[0]))
+    except Exception:
+        log.exception("RADAR P2 /linja failed")
+        text = "🚌 RADAR P2: leximi i linjës dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML")
+
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
@@ -4520,6 +4613,10 @@ def build_app():
     app.add_handler(CommandHandler("p2raport", cmd_p2raport))  # RADAR P2
     app.add_handler(CommandHandler("harta", cmd_harta))  # RADAR P2
     app.add_handler(CommandHandler("p2menu", cmd_p2menu))  # RADAR P2
+    app.add_handler(CommandHandler("leviz", cmd_leviz))  # RADAR P2
+    app.add_handler(CommandHandler("live", cmd_live))  # RADAR P2
+    app.add_handler(CommandHandler("grafiku", cmd_grafiku))  # RADAR P2
+    app.add_handler(CommandHandler("linja", cmd_linija))  # RADAR P2
     app.add_handler(MessageHandler(
         filters.Regex(r"^(🚌 Banka|🚌 Lake View|🗺 Harta live|🧠 Raporti javor|📍 Ku jam unë)$"),
         p2_button))  # RADAR P2 butonat

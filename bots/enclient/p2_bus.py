@@ -1013,3 +1013,144 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
     buf = _io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def render_gif(target_key=None, frames=14):
+    """Animacion i hartes: autobuset levizin sipas drejtimit/shpejtesise
+    se tyre reale (parashikim i shkurter vizual, ~30 sekonda levizje)."""
+    import io as _io
+    from PIL import Image
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    images = []
+    for step in range(frames):
+        moved = []
+        for v in vehicles:
+            speed = v.get("speed") or 0
+            heading = v.get("heading")
+            nv = dict(v)
+            if isinstance(heading, (int, float)) and speed >= 2:
+                dist_km = speed * (step * 2.5) / 3600.0
+                rad = math.radians(heading)
+                nv["lat"] = v["lat"] + dist_km * math.cos(rad) / 111.0
+                nv["lng"] = v["lng"] + dist_km * math.sin(rad) / 85.0
+            moved.append(nv)
+        png = render_map_png(target_key, moved)
+        images.append(Image.open(_io.BytesIO(png)).convert("P", palette=Image.ADAPTIVE))
+    buf = _io.BytesIO()
+    images[0].save(buf, format="GIF", save_all=True, append_images=images[1:],
+                   duration=220, loop=0)
+    return buf.getvalue()
+
+
+def render_eta_chart(target_key="lakeview"):
+    """Grafiku i pritjes: minutat e autobusit tend qe zbresin deri ne mberritje."""
+    import io as _io
+    from PIL import Image, ImageDraw, ImageFont
+    target = TARGETS[target_key]
+    target_progress, _z, _v, _t = _segment_progress(target["lat"], target["lng"])
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    approaching = sorted(
+        [v for v in vehicles if _approaching(v, target_progress)
+         and (target_key != "lakeview" or v.get("northbound"))],
+        key=lambda v: _eta_minutes(v, target_progress))
+    W, H = 1080, 620
+    img = Image.new("RGB", (W, H), (10, 10, 14))
+    draw = ImageDraw.Draw(img)
+    gold, white, muted = (212, 175, 55), (240, 240, 235), (160, 160, 165)
+
+    def font(size, bold=False):
+        path = ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+                else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        try:
+            return ImageFont.truetype(path, size)
+        except Exception:
+            return ImageFont.load_default()
+
+    draw.text((48, 36), f"◆ RADAR P2 — pritja te {target['label']}",
+              font=font(40, True), fill=gold)
+    if not approaching:
+        draw.text((48, 140), "Asnjë autobus nuk po afrohet tani.",
+                  font=font(32), fill=white)
+    else:
+        first = approaching[0]
+        eta = _eta_minutes(first, target_progress)
+        now = _dt.datetime.now(_TZ)
+        arrival = now + _dt.timedelta(minutes=eta)
+        draw.text((48, 104),
+                  f"{first['name']} · {first['zone']} · {_eta_range(first, target_progress)}",
+                  font=font(32, True), fill=white)
+        draw.text((48, 152), f"Mbërritja e vlerësuar: {arrival:%H:%M}",
+                  font=font(32), fill=muted)
+        left, right, top, bottom = 90, W - 70, 240, H - 110
+        draw.line([(left, top), (left, bottom)], fill=muted, width=3)
+        draw.line([(left, bottom), (right, bottom)], fill=muted, width=3)
+        points = []
+        steps = 24
+        for i in range(steps + 1):
+            frac = i / steps
+            remaining = eta * (1 - frac)
+            x = left + frac * (right - left)
+            y = bottom - (remaining / max(eta, 1)) * (bottom - top)
+            points.append((x, y))
+        draw.line(points, fill=gold, width=7, joint="curve")
+        for x, y in points[::6]:
+            draw.ellipse([x - 9, y - 9, x + 9, y + 9], fill=gold)
+        draw.text((left, bottom + 18), f"tani {now:%H:%M}", font=font(26), fill=muted)
+        draw.text((right - 170, bottom + 18), f"mbërritja {arrival:%H:%M}",
+                  font=font(26), fill=muted)
+        draw.text((left - 62, top - 14), f"{eta:.0f} min", font=font(26), fill=white)
+    draw.text((48, H - 52), "Krijuar nga Erion Nezha", font=font(25), fill=gold)
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def weather_text():
+    """Moti ne Tirane nga Open-Meteo (pa celes); bosh nese deshton."""
+    try:
+        import urllib.request as _urlreq
+        url = ("https://api.open-meteo.com/v1/forecast?latitude=41.3275"
+               "&longitude=19.8187&current=temperature_2m,precipitation,"
+               "weather_code&hourly=precipitation_probability&forecast_days=1"
+               "&timezone=Europe%2FTirane")
+        req = _urlreq.Request(url, headers={"User-Agent": "RADAR-P2-ErionNezha/1.0"})
+        with _urlreq.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+        current = data.get("current") or {}
+        temp = current.get("temperature_2m")
+        precip = current.get("precipitation") or 0
+        probs = (data.get("hourly") or {}).get("precipitation_probability") or []
+        hour = _dt.datetime.now(_TZ).hour
+        next_prob = max(probs[hour:hour + 3]) if probs[hour:hour + 3] else 0
+        parts = []
+        if isinstance(temp, (int, float)):
+            parts.append(f"{temp:.0f}°C")
+        if precip and precip > 0:
+            parts.append("po bie shi tani — merr çadër ☔")
+        elif next_prob >= 50:
+            parts.append(f"mundësi shiu {next_prob:.0f}% në orët e ardhshme ☔")
+        else:
+            parts.append("pa shi në orët e ardhshme")
+        return "🌦 Moti në Tiranë: " + ", ".join(parts) + "."
+    except Exception:
+        return ""
+
+
+def report_view(view_id):
+    """Linje tjeter e ATD sipas viewid (nga URL-ja e hartes se asaj linje)."""
+    username = os.environ.get("ATD_USERNAME")
+    password = os.environ.get("ATD_PASSWORD")
+    if not username or not password:
+        raise NotConfigured("Lidhja live nuk është konfiguruar.")
+    client = GpsGate()
+    login = client.login(username, password)
+    if isinstance(login, dict) and login.get("error"):
+        raise RuntimeError("Login te ATD dështoi.")
+    vehicles = [enrich(v) for v in extract_vehicles(client.latest_by_view(view_id))
+                if v.get("valid") and _is_fresh(v)]
+    if not vehicles:
+        return f"🚌 Linja (view {view_id}): asnjë autobus aktiv nuk u lexua tani."
+    lines = [f"🚌 <b>Linja ATD — view {view_id}</b> ({len(vehicles)} autobusë aktivë)"]
+    for v in sorted(vehicles, key=lambda x: x["name"]):
+        lines.append(f"• {_esc(v['name'])} · {v['zone']} · {_sentence(v)}.")
+    return "\n".join(lines)
