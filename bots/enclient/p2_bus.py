@@ -269,7 +269,38 @@ def fetch_vehicles():
     login = client.login(username, password)
     if isinstance(login, dict) and login.get("error"):
         raise RuntimeError("Login te ATD dështoi (kredencialet u refuzuan).")
-    return extract_vehicles(client.latest_by_view())
+    # Diagnostikë e sigurt (vetëm numra/status, kurrë kredenciale):
+    # pa të, çdo gabim i thirrjes së pozicioneve dukej si "0 autobusë".
+    try:
+        ctx = client.call(f"{BASE}/Services/Directory.ashx",
+                          "GetSessionContext", {})
+        res = ctx.get("result") if isinstance(ctx, dict) else None
+        app_id = res.get("ApplicationId") if isinstance(res, dict) else None
+        apps = res.get("Applications") if isinstance(res, dict) else None
+        app_ids = [a.get("id") for a in apps if isinstance(a, dict)] \
+            if isinstance(apps, list) else None
+        print(f"[RADAR P2] login ok, cookies={[c.name for c in client.jar]}, "
+              f"session ApplicationId={app_id}, Applications={app_ids}",
+              flush=True)
+    except Exception as exc:
+        print(f"[RADAR P2] GetSessionContext dështoi: "
+              f"{type(exc).__name__}: {exc}", flush=True)
+    payload = client.latest_by_view()
+    if isinstance(payload, dict) and payload.get("error"):
+        err = payload["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        print(f"[RADAR P2] GetLatestUserDataByView({VIEW_ID}) gabim: {msg}",
+              flush=True)
+        raise RuntimeError(f"ATD ktheu gabim për pozicionet: {msg}")
+    result = payload.get("result") if isinstance(payload, dict) else None
+    vehicles = extract_vehicles(payload)
+    valid = [v for v in vehicles if v.get("valid")]
+    print(f"[RADAR P2] view={VIEW_ID} result_type={type(result).__name__} "
+          f"result_len={len(result) if isinstance(result, list) else '-'} "
+          f"extracted={len(vehicles)} valid={len(valid)} "
+          f"sample={[(v['name'], v.get('utc')) for v in vehicles[:5]]}",
+          flush=True)
+    return vehicles
 
 
 
