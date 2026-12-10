@@ -56,11 +56,16 @@ class GpsGate:
 
     def call(self, url, method, params):
         self._id += 1
+        # Browser-i (GpsGate.Server._callJQuery në libs.js) dërgon GJITHMONË
+        # params.appId = Context.Session.ApplicationId dhe ?_METHOD=<metoda>.
+        # Pa appId, serveri kthen "Session application is not set."
+        # (provar live 2026-12-10) — ky ishte shkaku i "asnjë autobus aktiv".
+        params = dict(params, appId=APP_ID)
         body = json.dumps(
             {"id": self._id, "method": method, "params": params}
         ).encode()
         req = urllib.request.Request(
-            url,
+            f"{url}?_METHOD={method}",
             data=body,
             headers={
                 "Content-Type": "application/json; charset=utf-8",
