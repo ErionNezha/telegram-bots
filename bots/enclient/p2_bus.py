@@ -611,3 +611,122 @@ async def synthesize_voice(text):
         return audio or None
     except Exception:
         return None
+
+
+def render_map_png(target_key=None, vehicles=None):
+    """Harta e thjeshtuar ne kohe reale: korridori i verifikuar + pozicionet
+    e sakta live te autobuseve nga ATD (lat/lng reale, shkalle gjeografike).
+    Kthen bytes PNG. Jeshil = drejt qendres, portokalli = drejt jugut,
+    gri = ndalur. Pika jote shenohet me te kuqe kur jepet target_key."""
+    import io as _io
+    from PIL import Image, ImageDraw, ImageFont
+
+    if vehicles is None:
+        vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+    else:
+        vehicles = [enrich(v) for v in vehicles if v.get("valid")]
+
+    W, H = 1080, 1400
+    img = Image.new("RGB", (W, H), (10, 10, 14))
+    draw = ImageDraw.Draw(img)
+
+    def font(size, bold=False):
+        paths = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+            else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
+            else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+        for path in paths:
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    gold = (212, 175, 55)
+    white = (240, 240, 235)
+    muted = (160, 160, 165)
+    green = (46, 204, 113)
+    orange = (243, 156, 18)
+    grey = (140, 140, 145)
+    red = (231, 76, 60)
+
+    now = _dt.datetime.now(_TZ)
+    draw.text((48, 36), "RADAR P2 — harta live", font=font(46, True), fill=gold)
+    draw.text((48, 96), f"Pozicione reale nga ATD · {now:%d.%m.%Y %H:%M:%S}",
+              font=font(28), fill=muted)
+    # shigjeta e veriut
+    draw.polygon([(W - 90, 40), (W - 70, 95), (W - 110, 95)], fill=gold)
+    draw.text((W - 102, 100), "V", font=font(30, True), fill=gold)
+
+    points = [(lat, lng) for _n, lat, lng in CORRIDOR]
+    points += [(v["lat"], v["lng"]) for v in vehicles]
+    if target_key:
+        t = TARGETS[target_key]
+        points.append((t["lat"], t["lng"]))
+    min_lat = min(p[0] for p in points) - 0.004
+    max_lat = max(p[0] for p in points) + 0.004
+    min_lng = min(p[1] for p in points) - 0.006
+    max_lng = max(p[1] for p in points) + 0.006
+    top, bottom, left, right = 170, H - 190, 90, W - 90
+
+    def xy(lat, lng):
+        x = left + (lng - min_lng) / (max_lng - min_lng) * (right - left)
+        y = bottom - (lat - min_lat) / (max_lat - min_lat) * (bottom - top)
+        return x, y
+
+    # korridori
+    corridor_xy = [xy(lat, lng) for _n, lat, lng in CORRIDOR]
+    draw.line(corridor_xy, fill=(90, 75, 30), width=16, joint="curve")
+    draw.line(corridor_xy, fill=gold, width=6, joint="curve")
+    for (name, lat, lng), (x, y) in zip(CORRIDOR, corridor_xy):
+        draw.ellipse([x - 9, y - 9, x + 9, y + 9], fill=white, outline=gold, width=3)
+        label_x = x + 20 if lng < 19.835 else x - 20
+        anchor = "lm" if lng < 19.835 else "rm"
+        draw.text((label_x, y), name, font=font(27), fill=white, anchor=anchor)
+
+    # pika jote
+    if target_key:
+        t = TARGETS[target_key]
+        x, y = xy(t["lat"], t["lng"])
+        draw.ellipse([x - 26, y - 26, x + 26, y + 26], outline=red, width=6)
+        draw.ellipse([x - 8, y - 8, x + 8, y + 8], fill=red)
+        draw.rectangle([x + 32, y - 40, x + 300, y + 2], fill=(10, 10, 14))
+        draw.text((x + 40, y - 36), "TI JE KËTU", font=font(30, True), fill=red)
+
+    # autobuset: pozicion i sakte live
+    for v in vehicles:
+        x, y = xy(v["lat"], v["lng"])
+        speed = v.get("speed")
+        stopped = not (isinstance(speed, (int, float)) and speed >= 2)
+        color = grey if stopped else (green if v.get("northbound") else orange)
+        draw.ellipse([x - 20, y - 20, x + 20, y + 20], fill=color,
+                     outline=(10, 10, 14), width=4)
+        arrow = "↑" if v.get("northbound") else "↓"
+        draw.text((x, y), arrow, font=font(26, True), fill=(10, 10, 14), anchor="mm")
+        plate = str(v["name"]).replace(" P2", "").replace("-P2", "").strip()
+        speed_txt = "ndalur" if stopped else f"{speed:.0f} km/h"
+        label = f"{plate} · {speed_txt}"
+        lx = min(x + 28, W - 330)
+        bbox = draw.textbbox((lx, y), label, font=font(26, True), anchor="lm")
+        draw.rectangle([bbox[0] - 8, bbox[1] - 4, bbox[2] + 8, bbox[3] + 4],
+                       fill=(10, 10, 14))
+        draw.text((lx, y), label, font=font(26, True), fill=color, anchor="lm")
+
+    # legenda
+    ly = H - 150
+    for i, (color, label) in enumerate([
+            (green, "drejt qendrës (veri)"), (orange, "drejt Lundrës/TEG (jug)"),
+            (grey, "ndalur")]):
+        x = 48 + i * 350
+        draw.ellipse([x, ly, x + 26, ly + 26], fill=color)
+        draw.text((x + 38, ly + 13), label, font=font(25), fill=white, anchor="lm")
+    draw.text((48, H - 90),
+              "Linja e artë: korridori i verifikuar P2. Pikat: pozicioni i saktë live.",
+              font=font(25), fill=muted)
+    draw.text((48, H - 52), "Krijuar nga Erion Nezha", font=font(25), fill=gold)
+
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()

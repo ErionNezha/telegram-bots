@@ -4318,6 +4318,11 @@ async def _p2_report(update, target_key):
     import p2_bus
     try:
         text = await _asyncio.to_thread(p2_bus.report, target_key)
+        try:
+            png = await _asyncio.to_thread(p2_bus.render_map_png, target_key)
+            await update.message.reply_photo(photo=io.BytesIO(png))
+        except Exception:
+            log.exception("RADAR P2 map failed")
     except p2_bus.NotConfigured as exc:
         text = f"🚌 RADAR P2: {exc}"
     except Exception:
@@ -4349,6 +4354,25 @@ async def cmd_p2(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="HTML")
 
 
+async def cmd_harta(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /harta — harta e thjeshtuar live e linjes P2, vetem admin."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        png = await _asyncio.to_thread(p2_bus.render_map_png)
+        await update.message.reply_photo(
+            photo=io.BytesIO(png),
+            caption="🚌 RADAR P2 — harta live. Jeshil: drejt qendrës · "
+                    "Portokalli: drejt Lundrës/TEG · Gri: ndalur.")
+    except p2_bus.NotConfigured as exc:
+        await update.message.reply_text(f"🚌 RADAR P2: {exc}")
+    except Exception:
+        log.exception("RADAR P2 /harta failed")
+        await update.message.reply_text(
+            "🚌 RADAR P2: harta live dështoi tani, provo sërish pas pak.")
+
 async def cmd_p2raport(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user):
         return
@@ -4376,6 +4400,12 @@ async def _p2_alarm_loop(app):
             messages = await asyncio.to_thread(p2_bus.alarm_check)
             for text, voice_text in messages:
                 await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+                try:
+                    png = await asyncio.to_thread(
+                        p2_bus.render_map_png, "lakeview")
+                    await app.bot.send_photo(ADMIN_ID, photo=io.BytesIO(png))
+                except Exception:
+                    log.exception("RADAR P2 alarm map failed")
                 audio = await p2_bus.synthesize_voice(voice_text)
                 if audio:
                     await app.bot.send_voice(
@@ -4422,6 +4452,7 @@ def build_app():
     app.add_handler(CommandHandler("lakeview", cmd_lakeview))  # RADAR P2
     app.add_handler(CommandHandler("p2", cmd_p2))  # RADAR P2
     app.add_handler(CommandHandler("p2raport", cmd_p2raport))  # RADAR P2
+    app.add_handler(CommandHandler("harta", cmd_harta))  # RADAR P2
     app.add_handler(CommandHandler("marreveshje", adm_agreement))   # paketa 3
     app.add_handler(CommandHandler("orari", adm_work_hours))        # paketa 3
     app.add_handler(CommandHandler("orari_fundjave", adm_work_weekend))
