@@ -4305,6 +4305,31 @@ async def adm_extend(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------------------------------------------------------------- ndërtimi
+# ---------------------------------------------------------------- RADAR P2
+async def _p2_report(update, target_key):
+    """Komandat /banka dhe /lakeview — vetem admini (pronari)."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(p2_bus.report, target_key)
+    except p2_bus.NotConfigured as exc:
+        text = f"🚌 RADAR P2: {exc}"
+    except Exception:
+        log.exception("RADAR P2 report failed")
+        text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML")
+
+
+async def cmd_banka(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _p2_report(update, "banka")
+
+
+async def cmd_lakeview(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _p2_report(update, "lakeview")
+
+
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
@@ -4338,7 +4363,9 @@ def build_app():
     app.add_handler(CommandHandler("vleresime", adm_reviews))      # paketa 1–6 (F1)
     app.add_handler(CommandHandler("mireseardhje", adm_voice_set))  # F5
     app.add_handler(CommandHandler("hiq_mireseardhjen", adm_voice_clear))
-    app.add_handler(CommandHandler("raport", adm_report))           # F6
+    app.add_handler(CommandHandler("raport", adm_report))
+    app.add_handler(CommandHandler("banka", cmd_banka))  # RADAR P2
+    app.add_handler(CommandHandler("lakeview", cmd_lakeview))  # RADAR P2
     app.add_handler(CommandHandler("marreveshje", adm_agreement))   # paketa 3
     app.add_handler(CommandHandler("orari", adm_work_hours))        # paketa 3
     app.add_handler(CommandHandler("orari_fundjave", adm_work_weekend))
