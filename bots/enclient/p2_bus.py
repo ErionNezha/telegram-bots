@@ -37,7 +37,7 @@ def parse_json_rpc(text):
     JSON nga teksti, duke injoruar cdo gje para/pas tij."""
     # GpsGate kthen JS, jo JSON te paster: "queryTimeStamp":new Date(123)
     # (verifikuar live 2026-12-10). Kthe new Date(...) ne numer.
-    text = re.sub(r"new Date\((\d+)\)", r"\1", text)
+    text = re.sub(r"new Date\((-?\d+)\)", r"\1", text)
     text = re.sub(r'new Date\("([^"]*)"\)', r'"\1"', text)
     start = text.find("{")
     if start < 0:
