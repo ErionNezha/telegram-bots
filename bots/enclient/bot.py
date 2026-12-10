@@ -4456,7 +4456,8 @@ async def p2_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def p2_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user):
         return
-    loc = update.message.location
+    msg = update.effective_message
+    loc = msg.location if msg else None
     if not loc:
         return
     import asyncio as _asyncio
@@ -4464,12 +4465,20 @@ async def p2_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         text = await _asyncio.to_thread(
             p2_bus.report_at, loc.latitude, loc.longitude)
+        try:
+            png = await _asyncio.to_thread(
+                lambda: p2_bus.render_map_png(
+                    pin=(loc.latitude, loc.longitude)))
+            await msg.reply_photo(photo=io.BytesIO(png))
+        except Exception:
+            log.exception("RADAR P2 location map failed")
     except p2_bus.NotConfigured as exc:
         text = f"🚌 RADAR P2: {exc}"
     except Exception:
         log.exception("RADAR P2 location failed")
         text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
-    await update.message.reply_text(text, parse_mode="HTML")
+    await msg.reply_text(text, parse_mode="HTML")
+
 
 def build_app():
     if not TOKEN:

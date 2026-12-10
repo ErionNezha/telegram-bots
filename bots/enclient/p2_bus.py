@@ -623,22 +623,57 @@ def weekly_report_due(now=None):
     return weekly_report()
 
 
+def _compass(lat1, lng1, lat2, lng2):
+    """Drejtimi nga pika 1 te pika 2 si fjale shqip."""
+    y = math.sin(math.radians(lng2 - lng1)) * math.cos(math.radians(lat2))
+    x = (math.cos(math.radians(lat1)) * math.sin(math.radians(lat2))
+         - math.sin(math.radians(lat1)) * math.cos(math.radians(lat2))
+         * math.cos(math.radians(lng2 - lng1)))
+    deg = (math.degrees(math.atan2(y, x)) + 360) % 360
+    names = ["veri", "veri-lindje", "lindje", "jug-lindje",
+             "jug", "jug-perëndim", "perëndim", "veri-perëndim"]
+    return names[int((deg + 22.5) // 45) % 8], deg
+
+
 def report_at(lat, lng):
-    """Ku jam unë: autobusi më i afërt për pikën ku është pronari."""
+    """Ku jam unë, i detajuar: koordinatat e sakta, zona më e afërt e
+    linjës me distancë/drejtim/ecje, autobusët që afrohen nga të dy
+    drejtimet me minuta vlerësimi."""
     progress, zone, _vec, _total = _segment_progress(lat, lng)
+    zone_lat = zone_lng = None
+    for name, clat, clng in CORRIDOR:
+        if name == zone:
+            zone_lat, zone_lng = clat, clng
+    dist_km = haversine_km(lat, lng, zone_lat, zone_lng)
+    direction, deg = _compass(lat, lng, zone_lat, zone_lng)
+    walk_min = dist_km / 5.0 * 60.0
     vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     record_observations(vehicles)
+    lines = [
+        "📍 <b>Vendndodhja jote e saktë</b>",
+        f"Koordinatat: {lat:.6f}, {lng:.6f}",
+        f"Zona më e afërt e linjës P2: <b>{zone}</b>",
+        f"Distanca deri atje: <b>{dist_km:.2f} km</b> drejt {direction} "
+        f"({deg:.0f}°), rreth {walk_min:.0f} min në këmbë.",
+    ]
     if not vehicles:
-        return "🚌 RADAR P2: asnjë autobus aktiv nuk u lexua tani."
+        lines.append("🚌 Asnjë autobus aktiv nuk u lexua tani.")
+        return "\n".join(lines)
     approaching = sorted(
         [v for v in vehicles if _approaching(v, progress)],
         key=lambda v: _eta_minutes(v, progress))
-    lines = [f"📍 <b>Ti je afër zonës: {zone}</b>"]
     if approaching:
         first = approaching[0]
+        eta = _eta_minutes(first, progress)
         lines.append(
-            f"⏭ <b>Autobusi më i afërt:</b> {_esc(first['name'])} · {first['zone']} · "
-            f"vlerësim ~{_eta_minutes(first, progress):.0f} min; {_sentence(first)}.")
+            f"⏭ <b>Autobusi më i afërt për ty:</b> {_esc(first['name'])} · "
+            f"{first['zone']} · vlerësim ~{eta:.0f} min deri te zona jote; "
+            f"{_sentence(first)}.")
+        if eta <= walk_min:
+            lines.append("🔴 Autobusi mbërrin para se të arrish ti në këmbë — "
+                         "nisu tani ose prit tjetrin.")
+        else:
+            lines.append("🟢 Ke kohë të arrish te zona para autobusit.")
         if len(approaching) > 1:
             nxt = approaching[1]
             lines.append(
@@ -646,7 +681,7 @@ def report_at(lat, lng):
                 f"vlerësim ~{_eta_minutes(nxt, progress):.0f} min; {_sentence(nxt)}.")
     else:
         lines.append("⏭ Asnjë autobus nuk po i afrohet pikës tënde tani.")
-    lines.append("<i>Vlerësime nga pozicioni live; ATD nuk jep ETA zyrtare.</i>")
+    lines.append("<i>Minutat janë vlerësime nga pozicioni live; ATD nuk jep ETA zyrtare.</i>")
     return "\n".join(lines)
 
 
@@ -711,7 +746,7 @@ def _osm_background(W, H, min_lat, max_lat, min_lng, max_lng, top, bottom, left,
     except Exception:
         return None
 
-def render_map_png(target_key=None, vehicles=None):
+def render_map_png(target_key=None, vehicles=None, pin=None):
     """Harta e thjeshtuar ne kohe reale: korridori i verifikuar + pozicionet
     e sakta live te autobuseve nga ATD (lat/lng reale, shkalle gjeografike).
     Kthen bytes PNG. Jeshil = drejt qendres, portokalli = drejt jugut,
@@ -764,6 +799,8 @@ def render_map_png(target_key=None, vehicles=None):
     if target_key:
         t = TARGETS[target_key]
         points.append((t["lat"], t["lng"]))
+    if pin:
+        points.append(pin)
     min_lat = min(p[0] for p in points) - 0.004
     max_lat = max(p[0] for p in points) + 0.004
     min_lng = min(p[1] for p in points) - 0.006
@@ -794,9 +831,10 @@ def render_map_png(target_key=None, vehicles=None):
         draw.text((label_x, y), name, font=font(27), fill=white, anchor=anchor)
 
     # pika jote
-    if target_key:
-        t = TARGETS[target_key]
-        x, y = xy(t["lat"], t["lng"])
+    if pin or target_key:
+        plat, plng = pin if pin else (TARGETS[target_key]["lat"],
+                                      TARGETS[target_key]["lng"])
+        x, y = xy(plat, plng)
         draw.ellipse([x - 26, y - 26, x + 26, y + 26], outline=red, width=6)
         draw.ellipse([x - 8, y - 8, x + 8, y + 8], fill=red)
         draw.rectangle([x + 32, y - 40, x + 300, y + 2], fill=(10, 10, 14))
