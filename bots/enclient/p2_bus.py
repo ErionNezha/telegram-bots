@@ -29,6 +29,17 @@ class NotConfigured(Exception):
     pass
 
 
+def parse_json_rpc(text):
+    """GpsGate mund te ktheje JSON me mbetje pas tij (verifikuar live
+    2026-12-10: JSONDecodeError ne char 3928). Lexo objektin e pare
+    JSON nga teksti, duke injoruar cdo gje para/pas tij."""
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("Pergjigja e ATD nuk permban JSON.")
+    obj, _end = json.JSONDecoder().raw_decode(text[start:])
+    return obj
+
+
 class GpsGate:
     def __init__(self):
         self.jar = http.cookiejar.CookieJar()
@@ -52,7 +63,8 @@ class GpsGate:
             method="POST",
         )
         with self.opener.open(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+            text = resp.read().decode("utf-8", "replace")
+        return parse_json_rpc(text)
 
     def login(self, username, password):
         return self.call(
