@@ -344,11 +344,22 @@ def fetch_vehicles():
 
 
 
+def _is_fresh(vehicle, max_age_min=30):
+    """Pozicioni duhet të jetë i freskët (utc në ms); autobusët me
+    timestamp të vjetër (p.sh. të parkuar/offline) nuk duhen raportuar
+    si aktivë edhe pse valid=true."""
+    utc = vehicle.get("utc")
+    if not isinstance(utc, (int, float)) or utc <= 0:
+        return False
+    import time as _time
+    return (_time.time() * 1000 - utc) <= max_age_min * 60 * 1000
+
+
 def report(target_key):
     target = TARGETS[target_key]
     target_progress, _zone, _vec, _total = _segment_progress(
         target["lat"], target["lng"])
-    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     if not vehicles:
         return "🚌 RADAR P2: asnjë autobus aktiv nuk u lexua tani."
 
@@ -465,7 +476,7 @@ def record_observations(vehicles, now=None):
 
 def report_line():
     """Komanda /p2: linja e plote pa pike hipjeje."""
-    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     record_observations(vehicles)
     if not vehicles:
         return "🚌 RADAR P2: asnjë autobus aktiv nuk u lexua tani."
@@ -542,7 +553,7 @@ def alarm_check(now=None):
         return []
     target = TARGETS["lakeview"]
     target_progress, _z, _v, _t = _segment_progress(target["lat"], target["lng"])
-    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     record_observations(vehicles, now)
     state = _load_state()
     today = now.date().isoformat()
