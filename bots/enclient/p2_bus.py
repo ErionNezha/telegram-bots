@@ -252,11 +252,22 @@ def _status(vehicle):
 
 def _direction(vehicle):
     if vehicle.get("northbound") is True:
-        return "drejt qendrës ↑"
+        return "drejt qendrës (veri) ↑"
     if vehicle.get("northbound") is False:
-        return "drejt jugut ↓"
+        return "drejt Lundrës / TEG (jug) ↓"
     return "drejtimi i panjohur"
 
+
+
+def _sentence(vehicle):
+    """Fjali e qarte per autobusin, jo kode te shkurtra."""
+    speed = vehicle.get("speed")
+    direction = _direction(vehicle)
+    if isinstance(speed, (int, float)) and speed >= 2:
+        return f"po lëviz {direction} me {speed:.0f} km/h"
+    if isinstance(speed, (int, float)):
+        return f"është ndalur tani (drejtimi i fundit: {direction})"
+    return f"{direction}, shpejtësia nuk dihet"
 
 def _approaching(vehicle, target_progress):
     """A po i afrohet pikes se hipjes sipas progresit dhe drejtimit?"""
@@ -360,14 +371,14 @@ def report(target_key):
             advice = "🟢 Ke kohë, por mbaje nën vëzhgim."
         lines.append(
             f"⏭ <b>Autobusi yt:</b> {_esc(first['name'])} · {first['zone']} · "
-            f"vlerësim ~{eta:.0f} min · {_status(first)} · {_direction(first)}")
+            f"vlerësim ~{eta:.0f} min; {_sentence(first)}.")
         lines.append(advice)
         if len(approaching) > 1:
             nxt = approaching[1]
             lines.append(
                 f"⏭ <b>Tjetri pas tij:</b> {_esc(nxt['name'])} · {nxt['zone']} · "
                 f"vlerësim ~{_eta_minutes(nxt, target_progress):.0f} min · "
-                f"{_status(nxt)}")
+                f"{_sentence(nxt)}.")
     else:
         lines.append("⏭ Asnjë autobus nuk po i afrohet pikës tënde tani.")
 
@@ -388,8 +399,7 @@ def report(target_key):
                     target_key != "lakeview" or v.get("northbound")):
                 eta_txt = f" · ~{_eta_minutes(v, target_progress):.0f} min te ti"
             lines.append(
-                f"   🚌 {_esc(v['name'])} · {_direction(v)} · "
-                f"{_status(v)}{eta_txt}")
+                f"   🚌 {_esc(v['name'])} {_sentence(v)}{eta_txt}.")
     lines.append("")
     lines.append(
         "<i>Pozicionet janë live nga ATD; zonat dhe minutat janë vlerësime "
@@ -469,7 +479,7 @@ def report_line():
         if not zone_buses:
             lines.append("   · —")
         for v in zone_buses:
-            lines.append(f"   🚌 {_esc(v['name'])} · {_direction(v)} · {_status(v)}")
+            lines.append(f"   🚌 {_esc(v['name'])} {_sentence(v)}.")
     lines.append("")
     lines.append("<i>Pozicione live nga ATD; zonat janë vlerësime nga korridori i verifikuar.</i>")
     return "\n".join(lines)
