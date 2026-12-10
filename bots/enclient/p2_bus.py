@@ -22,8 +22,8 @@ VIEW_ID = 191  # P2
 
 # Pikat e hipjes se pronarit (lat, lng).
 TARGETS = {
-    "banka": {"label": "Banka e Shqipërisë", "lat": 41.32750, "lng": 19.81870},
-    "lakeview": {"label": "Lake View", "lat": 41.31328, "lng": 19.81528},
+    "banka": {"label": "Banka e Shqipërisë", "lat": 41.32790, "lng": 19.81830},
+    "lakeview": {"label": "Lake View", "lat": 41.31360, "lng": 19.81500},
 }
 
 
@@ -172,7 +172,7 @@ def estimate_minutes(vehicle, target):
 
 # Korridori i verifikuar i linjes P2, jug -> veri (koordinata te peraferta
 # per renditje ne linje; zona eshte vleresim nga pozicioni live).
-CORRIDOR = [
+ZONES = [
     ("Lundër / TEG", 41.2670, 19.8620),
     ("Sauk", 41.2950, 19.8450),
     ("Parku Zoologjik (E852)", 41.3060, 19.8260),
@@ -183,6 +183,35 @@ CORRIDOR = [
     ("Dëshmorët e Kombit", 41.3250, 19.8190),
     ("Banka / Sheshi Skënderbej", 41.32750, 19.81870),
     ("Zogu I", 41.3320, 19.8190),
+    ("Asim Vokshi / Bulevardi i Ri", 41.3380, 19.8160),
+]
+
+# Polilinja e detajuar e korridorit (pika te ndermjetme pergjate rrugeve)
+CORRIDOR = [
+    ("Lundër / TEG", 41.2670, 19.8620),
+    ("", 41.2740, 19.8580),
+    ("", 41.2820, 19.8520),
+    ("", 41.2890, 19.8480),
+    ("Sauk", 41.2950, 19.8450),
+    ("", 41.3000, 19.8380),
+    ("", 41.3035, 19.8310),
+    ("Parku Zoologjik (E852)", 41.3060, 19.8260),
+    ("", 41.3080, 19.8210),
+    ("Kristo Luarasi / Kosovarëve", 41.3100, 19.8180),
+    ("", 41.3118, 19.8162),
+    ("Lake View", 41.31328, 19.81528),
+    ("", 41.3158, 19.8146),
+    ("", 41.3178, 19.8142),
+    ("Abdyl Frashëri", 41.3190, 19.8140),
+    ("", 41.3206, 19.8156),
+    ("Bajram Curri / Presidenca", 41.3220, 19.8170),
+    ("", 41.3236, 19.8182),
+    ("Dëshmorët e Kombit", 41.3250, 19.8190),
+    ("", 41.3264, 19.8190),
+    ("Banka / Sheshi Skënderbej", 41.32750, 19.81870),
+    ("", 41.3298, 19.8189),
+    ("Zogu I", 41.3320, 19.8190),
+    ("", 41.3350, 19.8178),
     ("Asim Vokshi / Bulevardi i Ri", 41.3380, 19.8160),
 ]
 
@@ -208,7 +237,7 @@ def _segment_progress(lat, lng):
         proj_lng = lng_a + t * (lng_b - lng_a)
         dist = haversine_km(lat, lng, proj_lat, proj_lng)
         if best is None or dist < best[0]:
-            zone = name_a if t < 0.5 else name_b
+            zone = min(ZONES, key=lambda z: haversine_km(lat, lng, z[1], z[2]))[0]
             # drejtimi i korridorit ne kete segment (vektor njesi, km)
             seg_vec = (dx / (math.hypot(dx, dy) or 1.0),
                        dy / (math.hypot(dx, dy) or 1.0))
@@ -266,7 +295,9 @@ def _sentence(vehicle):
     if isinstance(speed, (int, float)) and speed >= 2:
         return f"po lëviz {direction} me {speed:.0f} km/h"
     if isinstance(speed, (int, float)):
-        return f"është ndalur tani (drejtimi i fundit: {direction})"
+        age = _age_min(vehicle)
+        age_txt = f", raportimi i fundit para {age:.0f} min" if age and age > 3 else ""
+        return f"është ndalur tani (drejtimi i fundit: {direction}{age_txt})"
     return f"{direction}, shpejtësia nuk dihet"
 
 def _approaching(vehicle, target_progress):
@@ -282,8 +313,73 @@ def _eta_minutes(vehicle, target_progress):
     dist_km = abs(target_progress - vehicle["progress_km"])
     speed = vehicle.get("speed") or 0
     eff = max(min(speed, 35), 13) if speed else 17
+    # Truri: shpejtesia reale e mesuar ne kete zone/fashe ore peshon me shume.
+    try:
+        import datetime as _d
+        hour = _d.datetime.now(_TZ).hour
+        band = "mengjes" if hour < 10 else ("mbremje" if hour >= 16 else "dite")
+        learned = _learned_speeds().get((vehicle.get("zone"), band))
+        if learned:
+            eff = 0.4 * eff + 0.6 * max(min(learned[0], 35), 8)
+    except Exception:
+        pass
     return dist_km / eff * 60.0
 
+
+
+_LEARNED_CACHE = {"ts": 0, "data": {}}
+
+
+def _learned_speeds():
+    """Shpejtesite reale te mesuara nga vezhgimet, per zone dhe fashe ore.
+    Kthen {(zona, fashe): (shpejtesi_mesatare, mostra)}."""
+    import time as _time
+    if _time.time() - _LEARNED_CACHE["ts"] < 600:
+        return _LEARNED_CACHE["data"]
+    data = {}
+    try:
+        path = _obs_path()
+        if path.exists():
+            sums = {}
+            for line in path.read_text(encoding="utf-8").splitlines()[-5000:]:
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                speed = r.get("speed")
+                if not isinstance(speed, (int, float)) or speed < 3:
+                    continue
+                hour = int(r["ts"][11:13]) if len(r.get("ts", "")) > 13 else 12
+                band = "mengjes" if hour < 10 else ("mbremje" if hour >= 16 else "dite")
+                key = (r.get("zone"), band)
+                total, count = sums.get(key, (0.0, 0))
+                sums[key] = (total + speed, count + 1)
+            data = {k: (total / count, count)
+                    for k, (total, count) in sums.items() if count >= 5}
+    except Exception:
+        data = {}
+    _LEARNED_CACHE.update({"ts": _time.time(), "data": data})
+    return data
+
+
+def _eta_range(vehicle, target_progress):
+    """Interval besimi i minutave: me i ngushte kur ka te dhena te mesuara."""
+    eta = _eta_minutes(vehicle, target_progress)
+    learned = _learned_speeds()
+    spread = 0.15 if learned else 0.30
+    low = max(0.0, eta * (1 - spread))
+    high = eta * (1 + spread) + 1
+    if high - low < 2:
+        return f"~{eta:.0f} min"
+    return f"~{low:.0f}–{high:.0f} min"
+
+
+def _age_min(vehicle):
+    utc = vehicle.get("utc")
+    if not isinstance(utc, (int, float)) or utc <= 0:
+        return None
+    import time as _time
+    return max(0.0, (_time.time() * 1000 - utc) / 60000.0)
 
 def fetch_vehicles():
     username = os.environ.get("ATD_USERNAME")
@@ -382,8 +478,11 @@ def report(target_key):
             advice = "🟢 Ke kohë, por mbaje nën vëzhgim."
         lines.append(
             f"⏭ <b>Autobusi yt:</b> {_esc(first['name'])} · {first['zone']} · "
-            f"vlerësim ~{eta:.0f} min; {_sentence(first)}.")
+            f"vlerësim {_eta_range(first, target_progress)}; {_sentence(first)}.")
         lines.append(advice)
+        if first["zone"] == "Lundër / TEG" and not (first.get("speed") or 0) >= 2:
+            lines.append("🅿 Autobusi është ende në Lundër/TEG; nisja pritet "
+                         "së shpejti sipas ritmit të linjës.")
         if len(approaching) > 1:
             nxt = approaching[1]
             lines.append(
@@ -398,7 +497,7 @@ def report(target_key):
     by_zone = {}
     for v in sorted(vehicles, key=lambda x: x["progress_km"]):
         by_zone.setdefault(v["zone"], []).append(v)
-    for zone_name, _lat, _lng in CORRIDOR:
+    for zone_name, _lat, _lng in ZONES:
         marker = " 📍 <b>TI JE KËTU</b>" if zone_name == TARGET_ZONE[target_key] else ""
         lines.append(f"<b>{zone_name}</b>{marker}")
         zone_buses = by_zone.get(zone_name, [])
@@ -408,7 +507,7 @@ def report(target_key):
             eta_txt = ""
             if _approaching(v, target_progress) and (
                     target_key != "lakeview" or v.get("northbound")):
-                eta_txt = f" · ~{_eta_minutes(v, target_progress):.0f} min te ti"
+                eta_txt = f" · {_eta_range(v, target_progress)} te ti"
             lines.append(
                 f"   🚌 {_esc(v['name'])} {_sentence(v)}{eta_txt}.")
     lines.append("")
@@ -484,7 +583,7 @@ def report_line():
     by_zone = {}
     for v in sorted(vehicles, key=lambda x: x["progress_km"]):
         by_zone.setdefault(v["zone"], []).append(v)
-    for zone_name, _lat, _lng in CORRIDOR:
+    for zone_name, _lat, _lng in ZONES:
         lines.append(f"<b>{zone_name}</b>")
         zone_buses = by_zone.get(zone_name, [])
         if not zone_buses:
@@ -574,7 +673,19 @@ def alarm_check(now=None):
         slot["seen_eta"][v["name"]] = _eta_minutes(v, target_progress)
     for v in approaching[:1]:  # alarm vetem per autobusin me te afert
         eta = _eta_minutes(v, target_progress)
+        prev_eta = slot.setdefault("alerted_eta", {}).get(v["name"])
+        if (v["name"] in slot["alerted"] and prev_eta is not None
+                and eta >= prev_eta + 4
+                and v["name"] not in slot.setdefault("delay_told", [])):
+            slot["delay_told"].append(v["name"])
+            messages.append((
+                f"🚌 <b>RADAR P2 — {target['label']}</b>\n"
+                f"Autobusi <b>{_esc(v['name'])}</b> u vonua: tani vlerësim "
+                f"{_eta_range(v, target_progress)} larg (te {v['zone']}).",
+                f"Autobusi u vonua. Tani rreth {eta:.0f} minuta larg.",
+                target_key))
         if eta <= 10 and v["name"] not in slot["alerted"]:
+            slot.setdefault("alerted_eta", {})[v["name"]] = eta
             slot["alerted"].append(v["name"])
             nxt = ""
             others = [x for x in approaching if x["name"] != v["name"]]
@@ -824,7 +935,8 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
     corridor_xy = [xy(lat, lng) for _n, lat, lng in CORRIDOR]
     draw.line(corridor_xy, fill=(90, 75, 30), width=16, joint="curve")
     draw.line(corridor_xy, fill=gold, width=6, joint="curve")
-    for (name, lat, lng), (x, y) in zip(CORRIDOR, corridor_xy):
+    for name, lat, lng in ZONES:
+        x, y = xy(lat, lng)
         draw.ellipse([x - 9, y - 9, x + 9, y + 9], fill=white, outline=gold, width=3)
         label_x = x + 20 if lng < 19.835 else x - 20
         anchor = "lm" if lng < 19.835 else "rm"
@@ -841,7 +953,8 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         draw.text((x + 40, y - 36), "TI JE KËTU", font=font(30, True), fill=red)
 
     # autobuset: pozicion i sakte live
-    for v in vehicles:
+    _label_ys = []
+    for v in sorted(vehicles, key=lambda item: -item["lat"]):
         x, y = xy(v["lat"], v["lng"])
         speed = v.get("speed")
         stopped = not (isinstance(speed, (int, float)) and speed >= 2)
@@ -854,6 +967,11 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         speed_txt = "ndalur" if stopped else f"{speed:.0f} km/h"
         label = f"{plate} · {speed_txt}"
         lx = min(x + 28, W - 330)
+        ly = y
+        while any(abs(ly - used) < 36 for used in _label_ys):
+            ly += 36
+        _label_ys.append(ly)
+        y = ly
         bbox = draw.textbbox((lx, y), label, font=font(26, True), anchor="lm")
         draw.rectangle([bbox[0] - 8, bbox[1] - 4, bbox[2] + 8, bbox[3] + 4],
                        fill=(10, 10, 14))
