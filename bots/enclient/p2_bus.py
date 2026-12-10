@@ -13,6 +13,7 @@ import http.cookiejar
 import json
 import math
 import os
+import re
 import urllib.request
 
 BASE = "https://bus.atd-grp.com"
@@ -33,6 +34,10 @@ def parse_json_rpc(text):
     """GpsGate mund te ktheje JSON me mbetje pas tij (verifikuar live
     2026-12-10: JSONDecodeError ne char 3928). Lexo objektin e pare
     JSON nga teksti, duke injoruar cdo gje para/pas tij."""
+    # GpsGate kthen JS, jo JSON te paster: "queryTimeStamp":new Date(123)
+    # (verifikuar live 2026-12-10). Kthe new Date(...) ne numer.
+    text = re.sub(r"new Date\((\d+)\)", r"\1", text)
+    text = re.sub(r'new Date\("([^"]*)"\)', r'"\1"', text)
     start = text.find("{")
     if start < 0:
         raise ValueError("Pergjigja e ATD nuk permban JSON.")
