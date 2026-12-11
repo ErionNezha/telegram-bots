@@ -185,13 +185,55 @@ def load_app(name, path):
 MAX_BODY = 1_048_576  # M3: cap 1 MB për body-n e webhook-ut (Telegram dërgon < 64 KB)
 
 
+
+# RADAR P2 bridge: pozicionet live per hartën në kohë reale
+# (radar-p2-live.netlify.app). Vetëm pozicione autobusësh, me cache 10s;
+# kredencialet ATD mbeten në env të këtij shërbimi dhe nuk dalin jashtë.
+_P2_CACHE = {"ts": 0.0, "body": None}
+_P2_MODULE = None
+
+
+def _p2_positions_body():
+    global _P2_MODULE
+    now = time.time()
+    if _P2_CACHE["body"] is not None and now - _P2_CACHE["ts"] < 10:
+        return _P2_CACHE["body"]
+    if _P2_MODULE is None:
+        path = os.path.join(BASE, "bots", "enclient", "p2_bus.py")
+        spec = importlib.util.spec_from_file_location("p2_bus_bridge", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _P2_MODULE = module
+    vehicles = []
+    for v in _P2_MODULE.fetch_vehicles():
+        if not v.get("valid") or not _P2_MODULE._is_fresh(v):
+            continue
+        vehicles.append({
+            "name": v.get("name"),
+            "lat": v.get("lat"),
+            "lng": v.get("lng"),
+            "speed": v.get("speed"),
+            "heading": v.get("heading"),
+            "utc": v.get("utc"),
+        })
+    body = json.dumps({
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "vehicles": vehicles,
+    }).encode("utf-8")
+    _P2_CACHE.update({"ts": now, "body": body})
+    return body
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def _respond(self, code, body=b"", content_type="text/plain"):
+    def _respond(self, code, body=b"", content_type="text/plain",
+                 extra_headers=None):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -208,6 +250,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 {"status": "ok" if ok else "degraded", "bots": bots},
                 sort_keys=True).encode("utf-8")
             self._respond(200 if ok else 503, body, "application/json")
+            return
+        if path == "/api/p2/positions":
+            try:
+                body = _p2_positions_body()
+            except Exception as exc:
+                print(f"[radar-p2] positions failed: {exc}", flush=True)
+                body = json.dumps(
+                    {"error": "atd_failed", "vehicles": []}).encode("utf-8")
+                self._respond(502, body, "application/json",
+                              {"Access-Control-Allow-Origin": "*"})
+                return
+            self._respond(200, body, "application/json",
+                          {"Access-Control-Allow-Origin": "*",
+                           "Cache-Control": "no-store"})
             return
         self._respond(200, b"ok - telegram bots running")
 
