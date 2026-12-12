@@ -84,7 +84,7 @@ class GpsGate:
             },
             method="POST",
         )
-        with self.opener.open(req, timeout=30) as resp:
+        with self.opener.open(req, timeout=20) as resp:
             text = resp.read().decode("utf-8", "replace")
         return parse_json_rpc(text)
 
@@ -381,7 +381,7 @@ def _age_min(vehicle):
     import time as _time
     return max(0.0, (_time.time() * 1000 - utc) / 60000.0)
 
-def fetch_vehicles():
+def _fetch_once():
     username = os.environ.get("ATD_USERNAME")
     password = os.environ.get("ATD_PASSWORD")
     if not username or not password:
@@ -405,22 +405,9 @@ def fetch_vehicles():
         domain_specified=True, domain_initial_dot=False, path="/",
         path_specified=True, secure=True, expires=None, discard=True,
         comment=None, comment_url=None, rest={}, rfc2109=False))
-    # Diagnostikë e sigurt (vetëm numra/status, kurrë kredenciale):
-    # pa të, çdo gabim i thirrjes së pozicioneve dukej si "0 autobusë".
-    try:
-        ctx = client.call(f"{BASE}/Services/Directory.ashx",
-                          "GetSessionContext", {})
-        res = ctx.get("result") if isinstance(ctx, dict) else None
-        app_id = res.get("ApplicationId") if isinstance(res, dict) else None
-        apps = res.get("Applications") if isinstance(res, dict) else None
-        app_ids = [a.get("id") for a in apps if isinstance(a, dict)] \
-            if isinstance(apps, list) else None
-        print(f"[RADAR P2] login ok, cookies={[c.name for c in client.jar]}, "
-              f"session ApplicationId={app_id}, Applications={app_ids}",
-              flush=True)
-    except Exception as exc:
-        print(f"[RADAR P2] GetSessionContext dështoi: "
-              f"{type(exc).__name__}: {exc}", flush=True)
+    # (2026-12-12) GetSessionContext diagnostik u hoq: cookie + appId
+    # janë të vendosur më sipër; thirrja ekstra shtonte vonesë dhe një
+    # pikë dështimi në çdo lexim. Gabimet e pozicioneve log-ohen më poshtë.
     payload = client.latest_by_view()
     if isinstance(payload, dict) and payload.get("error"):
         err = payload["error"]
@@ -439,6 +426,25 @@ def fetch_vehicles():
     return vehicles
 
 
+def fetch_vehicles():
+    """Lexim ATD me 1 riprovë për gabime kalimtare (rrjet/timeout/5xx).
+    Buxheti total: 2 tentativa; gabimet e konfigurimit/autentikimit nuk
+    riprovohen. Kthimi i dështimit te thirrësi mbetet i ndershëm."""
+    import time as _time
+    import urllib.error as _uerr
+    try:
+        return _fetch_once()
+    except NotConfigured:
+        raise
+    except RuntimeError:
+        raise  # login i refuzuar / gabim ATD: riprova nuk ndihmon
+    except (_uerr.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        print(f"[RADAR P2] leximi dështoi ({type(exc).__name__}: {exc}); "
+              f"riprovë pas 2s", flush=True)
+        _time.sleep(2)
+        return _fetch_once()
+
+
 
 def _is_fresh(vehicle, max_age_min=30):
     """Pozicioni duhet të jetë i freskët (utc në ms); autobusët me
@@ -448,7 +454,10 @@ def _is_fresh(vehicle, max_age_min=30):
     if not isinstance(utc, (int, float)) or utc <= 0:
         return False
     import time as _time
-    return (_time.time() * 1000 - utc) <= max_age_min * 60 * 1000
+    age_ms = _time.time() * 1000 - utc
+    # Timestamp në të ardhmen (>2 min) = orë e gabuar e pajisjes; pa këtë
+    # kontroll autobusi do të dukej "i freskët" pafundësisht.
+    return -2 * 60 * 1000 <= age_ms <= max_age_min * 60 * 1000
 
 
 def report(target_key):
@@ -525,6 +534,8 @@ try:
     from zoneinfo import ZoneInfo as _ZoneInfo
     _TZ = _ZoneInfo("Europe/Tirane")
 except Exception:  # pragma: no cover
+    print("[RADAR P2] KUJDES: Europe/Tirane mungon, alarmet në UTC!",
+          flush=True)
     _TZ = _dt.timezone.utc
 
 
@@ -549,9 +560,32 @@ def _load_state():
 
 def _save_state(state):
     try:
-        _state_path().write_text(json.dumps(state), encoding="utf-8")
-    except Exception:
-        pass
+        path = _state_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        tmp.replace(path)  # atomike: restart në mes nuk e prish file-in
+        return True
+    except Exception as exc:
+        print(f"[RADAR P2] ruajtja e state dështoi: {exc}", flush=True)
+        return False
+
+
+# State i alarmeve ruhet VETËM pasi mesazhet të jenë dërguar me sukses
+# (commit_pending_state nga bot.py). Nëse dërgimi dështon, discard e lë
+# alarmin të riprovohet minutën tjetër në vend që të humbasë heshturazi.
+_PENDING_STATE = None
+
+
+def commit_pending_state():
+    global _PENDING_STATE
+    if _PENDING_STATE is not None:
+        _save_state(_PENDING_STATE)
+        _PENDING_STATE = None
+
+
+def discard_pending_state():
+    global _PENDING_STATE
+    _PENDING_STATE = None
 
 
 def record_observations(vehicles, now=None):
@@ -566,8 +600,8 @@ def record_observations(vehicles, now=None):
                     "zone": v.get("zone"), "progress_km": round(v.get("progress_km", 0), 3),
                     "speed": v.get("speed"), "northbound": v.get("northbound"),
                 }, ensure_ascii=False) + "\n")
-        lines = path.read_text(encoding="utf-8").splitlines()
-        if len(lines) > 5000:
+        if path.stat().st_size > 1_500_000:  # ~5000 rreshta; jo lexim çdo herë
+            lines = path.read_text(encoding="utf-8").splitlines()
             path.write_text("\n".join(lines[-5000:]) + "\n", encoding="utf-8")
     except Exception:
         pass
@@ -671,7 +705,10 @@ def alarm_check(now=None):
         key=lambda v: _eta_minutes(v, target_progress))
     for v in approaching:
         slot["seen_eta"][v["name"]] = _eta_minutes(v, target_progress)
-    for v in approaching[:1]:  # alarm vetem per autobusin me te afert
+    # Alarm për më të afërtin; edhe i dyti nëse i pari është alarmuar
+    # tashmë dhe i dyti hyn në dritaren 10 min (ndryshe humbiste).
+    _first_alerted = bool(approaching) and approaching[0]["name"] in slot["alerted"]
+    for v in approaching[:2] if _first_alerted else approaching[:1]:
         eta = _eta_minutes(v, target_progress)
         prev_eta = slot.setdefault("alerted_eta", {}).get(v["name"])
         if (v["name"] in slot["alerted"] and prev_eta is not None
@@ -703,7 +740,7 @@ def alarm_check(now=None):
     for v in pool:
         passed = (v["progress_km"] > target_progress + 0.35 if v.get("northbound")
                   else v["progress_km"] < target_progress - 0.35)
-        if (passed and v["name"] in slot.get("seen_eta", {})
+        if (passed and slot.get("seen_eta", {}).get(v["name"], 999) <= 15
                 and v["name"] not in slot["missed"]):
             slot["missed"].append(v["name"])
             nxt_txt = "Asnjë autobus tjetër nuk shihet tani drejt pikës tënde."
@@ -716,7 +753,8 @@ def alarm_check(now=None):
                 f"{target['label']}. {nxt_txt}",
                 f"Autobusi kaloi {target['label']}. Kontrollo mesazhin për autobusin tjetër.",
                 target_key))
-    _save_state(state)
+    global _PENDING_STATE
+    _PENDING_STATE = state  # ruhet pas dërgimit të suksesshëm (bot.py)
     return messages
 
 
@@ -729,9 +767,14 @@ def weekly_report_due(now=None):
     week = now.strftime("%G-W%V")
     if state.get("weekly_sent") == week:
         return None
-    state["weekly_sent"] = week
+    return weekly_report()  # shënohet pas dërgimit: mark_weekly_sent()
+
+
+def mark_weekly_sent(now=None):
+    now = now or _dt.datetime.now(_TZ)
+    state = _load_state()
+    state["weekly_sent"] = now.strftime("%G-W%V")
     _save_state(state)
-    return weekly_report()
 
 
 def _compass(lat1, lng1, lat2, lng2):

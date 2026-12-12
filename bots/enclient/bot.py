@@ -4395,30 +4395,53 @@ async def _p2_alarm_loop(app):
                  len([v for v in _vehicles if v.get("valid")]))
     except Exception:
         log.exception("RADAR P2 vetë-test dështoi")
+    import time as _time
     while True:
+        _t0 = _time.monotonic()
         try:
             messages = await asyncio.to_thread(p2_bus.alarm_check)
+            _all_sent = True
             for text, voice_text, target_key in messages:
-                weather = await asyncio.to_thread(p2_bus.weather_text)
-                if weather:
-                    text = text + "\n" + weather
-                await app.bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+                try:
+                    try:
+                        weather = await asyncio.to_thread(p2_bus.weather_text)
+                    except Exception:
+                        weather = None
+                    if weather:
+                        text = text + "\n" + weather
+                    await app.bot.send_message(ADMIN_ID, text,
+                                               parse_mode="HTML")
+                except Exception:
+                    # Një dërgim i dështuar nuk vret mesazhet e tjera dhe
+                    # state nuk ruhet: alarmi riprovohet minutën tjetër.
+                    _all_sent = False
+                    log.exception("RADAR P2 alarm send failed")
+                    continue
                 try:
                     png = await asyncio.to_thread(
                         p2_bus.render_map_png, target_key)
                     await app.bot.send_photo(ADMIN_ID, photo=io.BytesIO(png))
                 except Exception:
                     log.exception("RADAR P2 alarm map failed")
-                audio = await p2_bus.synthesize_voice(voice_text)
-                if audio:
-                    await app.bot.send_voice(
-                        ADMIN_ID, voice=io.BytesIO(audio))
+                try:
+                    audio = await p2_bus.synthesize_voice(voice_text)
+                    if audio:
+                        await app.bot.send_voice(
+                            ADMIN_ID, voice=io.BytesIO(audio))
+                except Exception:
+                    log.exception("RADAR P2 alarm voice failed")
+            if _all_sent:
+                await asyncio.to_thread(p2_bus.commit_pending_state)
+            else:
+                await asyncio.to_thread(p2_bus.discard_pending_state)
             weekly = await asyncio.to_thread(p2_bus.weekly_report_due)
             if weekly:
                 await app.bot.send_message(ADMIN_ID, weekly, parse_mode="HTML")
+                await asyncio.to_thread(p2_bus.mark_weekly_sent)
         except Exception:
             log.exception("RADAR P2 alarm loop failed")
-        await asyncio.sleep(60)
+        # Kadencë ~60s gjithsej (jo 60s + koha e punës).
+        await asyncio.sleep(max(5.0, 60.0 - (_time.monotonic() - _t0)))
 
 
 P2_KB = ReplyKeyboardMarkup(

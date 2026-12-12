@@ -191,9 +191,17 @@ MAX_BODY = 1_048_576  # M3: cap 1 MB për body-n e webhook-ut (Telegram dërgon 
 # kredencialet ATD mbeten në env të këtij shërbimi dhe nuk dalin jashtë.
 _P2_CACHE = {"ts": 0.0, "body": None}
 _P2_MODULE = None
+_P2_LOCK = threading.Lock()  # një lexim ATD në herë, edhe nën ngarkesë
 
 
 def _p2_positions_body():
+    # Lock: kërkesat paralele presin cache-in në vend që secila të bëjë
+    # login ATD (endpoint publik; mbron ATD-në dhe shërbimin nga flood).
+    with _P2_LOCK:
+        return _p2_positions_body_locked()
+
+
+def _p2_positions_body_locked():
     global _P2_MODULE
     now = time.time()
     if _P2_CACHE["body"] is not None and now - _P2_CACHE["ts"] < 10:
@@ -220,7 +228,9 @@ def _p2_positions_body():
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "vehicles": vehicles,
     }).encode("utf-8")
-    _P2_CACHE.update({"ts": now, "body": body})
+    # ts = koha e përfundimit, jo e fillimit (leximi i ngadaltë nuk e
+    # bën cache-in të skadojë menjëherë).
+    _P2_CACHE.update({"ts": time.time(), "body": body})
     return body
 
 
@@ -247,7 +257,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     for name, _ in BOTS}
             ok = all(v == "ready" for v in bots.values())
             body = json.dumps(
-                {"status": "ok" if ok else "degraded", "bots": bots},
+                {"status": "ok" if ok else "degraded", "bots": bots,
+                 "p2_positions_age_s": (
+                     round(time.time() - _P2_CACHE["ts"])
+                     if _P2_CACHE["body"] is not None else None)},
                 sort_keys=True).encode("utf-8")
             self._respond(200 if ok else 503, body, "application/json")
             return
@@ -256,6 +269,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 body = _p2_positions_body()
             except Exception as exc:
                 print(f"[radar-p2] positions failed: {exc}", flush=True)
+                if _P2_CACHE["body"] is not None:
+                    # Stale-on-error: harta mban pozicionet e fundit me
+                    # shenjën stale + updated_at të vjetër, jo bosh.
+                    stale = json.loads(_P2_CACHE["body"])
+                    stale["stale"] = True
+                    self._respond(200, json.dumps(stale).encode("utf-8"),
+                                  "application/json",
+                                  {"Access-Control-Allow-Origin": "*",
+                                   "Cache-Control": "no-store"})
+                    return
                 body = json.dumps(
                     {"error": "atd_failed", "vehicles": []}).encode("utf-8")
                 self._respond(502, body, "application/json",
