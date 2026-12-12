@@ -141,6 +141,9 @@ def _mark_posted(today):
         print(f"[channel-post] s'u ruajt gjendja: {e}", flush=True)
 
 
+_POST_ATTEMPTS = {"day": "", "n": 0}
+
+
 def channel_post_loop():
     """Planifikuesi i postimit ditor: një herë në ditë, pas orës 09:41 (Tiranë).
 
@@ -153,11 +156,15 @@ def channel_post_loop():
             now = _tirana_now()
             today = now.strftime("%Y-%m-%d")
             due = (now.hour, now.minute) >= (POST_HOUR, POST_MINUTE)
-            if due and _last_posted_date() != today:
+            if _POST_ATTEMPTS["day"] != today:
+                _POST_ATTEMPTS.update({"day": today, "n": 0})
+            if due and _last_posted_date() != today \
+                    and _POST_ATTEMPTS["n"] < 3:
                 if not os.environ.get("TELEGRAM_TOKEN"):
                     print("[channel-post] kapërcehet: mungon TELEGRAM_TOKEN",
                           flush=True)
                 else:
+                    _POST_ATTEMPTS["n"] += 1
                     print(f"[channel-post] po postohet libri i ditës ({today})...",
                           flush=True)
                     r = subprocess.run([sys.executable, POST_SCRIPT],
@@ -195,10 +202,17 @@ _P2_LOCK = threading.Lock()  # një lexim ATD në herë, edhe nën ngarkesë
 
 
 def _p2_positions_body():
-    # Lock: kërkesat paralele presin cache-in në vend që secila të bëjë
-    # login ATD (endpoint publik; mbron ATD-në dhe shërbimin nga flood).
-    with _P2_LOCK:
+    # Lock: një lexim ATD në herë. Nëse një lexim është në vazhdim dhe ka
+    # cache, kthe cache-in menjëherë — kërkesat publike nuk grumbullojnë
+    # thread-e duke pritur (flood protection).
+    if not _P2_LOCK.acquire(blocking=False):
+        if _P2_CACHE["body"] is not None:
+            return _P2_CACHE["body"]
+        _P2_LOCK.acquire()
+    try:
         return _p2_positions_body_locked()
+    finally:
+        _P2_LOCK.release()
 
 
 def _p2_positions_body_locked():
@@ -389,7 +403,19 @@ async def run_bot(name, path):
             await app.start()
             READY.add(name)
             print(f"[server] boti '{name}' gati", flush=True)
-            return
+            # Monitor: nëse app-i ndalon pas nisjes, health nuk duhet të
+            # thotë "ready" përgjithmonë — hiqe nga READY dhe rinis.
+            while getattr(app, "running", True):
+                await asyncio.sleep(30)
+            print(f"[server] boti '{name}' ndaloi pas nisjes; riniset",
+                  flush=True)
+            READY.discard(name)
+            APPS.pop(name, None)
+            try:
+                await app.shutdown()
+            except Exception:
+                pass
+            await asyncio.sleep(5)
         except asyncio.CancelledError:
             APPS.pop(name, None)
             READY.discard(name)

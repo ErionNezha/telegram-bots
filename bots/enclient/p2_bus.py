@@ -121,18 +121,31 @@ def extract_vehicles(payload):
                     pos.get("lng"), (int, float)
                 ):
                     vel = tp.get("vel") or {}
-                    found.append(
-                        {
+                    # GPS pa fix kthen 0,0 ose koordinata absurde: jashtë
+                    # Shqipërisë nuk është autobus P2, hidhe poshtë.
+                    if not (39.0 <= pos["lat"] <= 42.8
+                            and 18.8 <= pos["lng"] <= 21.2):
+                        pass
+                    else:
+                        speed = vel.get("speed")
+                        if not isinstance(speed, (int, float)) \
+                                or not (0 <= speed <= 120):
+                            speed = None  # shpejtësi absurde = e panjohur
+                        heading = vel.get("heading")
+                        if isinstance(heading, (int, float)):
+                            heading = heading % 360
+                        else:
+                            heading = None
+                        found.append({
                             "name": node.get("name") or node.get("username")
                             or str(node.get("id", "?")),
                             "lat": float(pos["lat"]),
                             "lng": float(pos["lng"]),
-                            "speed": vel.get("speed"),
-                            "heading": vel.get("heading"),
+                            "speed": speed,
+                            "heading": heading,
                             "utc": tp.get("utc"),
                             "valid": tp.get("valid", True),
-                        }
-                    )
+                        })
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -292,13 +305,14 @@ def _sentence(vehicle):
     """Fjali e qarte per autobusin, jo kode te shkurtra."""
     speed = vehicle.get("speed")
     direction = _direction(vehicle)
+    age = _age_min(vehicle)
+    age_txt = f" (raportimi i fundit para {age:.0f} min)" \
+        if age and age > 3 else ""
     if isinstance(speed, (int, float)) and speed >= 2:
-        return f"po lëviz {direction} me {speed:.0f} km/h"
+        return f"po lëviz {direction} me {speed:.0f} km/h{age_txt}"
     if isinstance(speed, (int, float)):
-        age = _age_min(vehicle)
-        age_txt = f", raportimi i fundit para {age:.0f} min" if age and age > 3 else ""
         return f"është ndalur tani (drejtimi i fundit: {direction}{age_txt})"
-    return f"{direction}, shpejtësia nuk dihet"
+    return f"{direction}, shpejtësia nuk dihet{age_txt}"
 
 def _approaching(vehicle, target_progress):
     """A po i afrohet pikes se hipjes sipas progresit dhe drejtimit?"""
@@ -367,6 +381,9 @@ def _eta_range(vehicle, target_progress):
     eta = _eta_minutes(vehicle, target_progress)
     learned = _learned_speeds()
     spread = 0.15 if learned else 0.30
+    age = _age_min(vehicle)
+    if age and age > 3:
+        spread += min(0.35, age / 60.0)  # pozicion i vjetër = pasiguri më e madhe
     low = max(0.0, eta * (1 - spread))
     high = eta * (1 + spread) + 1
     if high - low < 2:
@@ -381,7 +398,7 @@ def _age_min(vehicle):
     import time as _time
     return max(0.0, (_time.time() * 1000 - utc) / 60000.0)
 
-def _fetch_once():
+def _fetch_once(view_id=VIEW_ID):
     username = os.environ.get("ATD_USERNAME")
     password = os.environ.get("ATD_PASSWORD")
     if not username or not password:
@@ -408,17 +425,17 @@ def _fetch_once():
     # (2026-12-12) GetSessionContext diagnostik u hoq: cookie + appId
     # janë të vendosur më sipër; thirrja ekstra shtonte vonesë dhe një
     # pikë dështimi në çdo lexim. Gabimet e pozicioneve log-ohen më poshtë.
-    payload = client.latest_by_view()
+    payload = client.latest_by_view(view_id)
     if isinstance(payload, dict) and payload.get("error"):
         err = payload["error"]
         msg = err.get("message") if isinstance(err, dict) else str(err)
-        print(f"[RADAR P2] GetLatestUserDataByView({VIEW_ID}) gabim: {msg}",
+        print(f"[RADAR P2] GetLatestUserDataByView({view_id}) gabim: {msg}",
               flush=True)
         raise RuntimeError(f"ATD ktheu gabim për pozicionet: {msg}")
     result = payload.get("result") if isinstance(payload, dict) else None
     vehicles = extract_vehicles(payload)
     valid = [v for v in vehicles if v.get("valid")]
-    print(f"[RADAR P2] view={VIEW_ID} result_type={type(result).__name__} "
+    print(f"[RADAR P2] view={view_id} result_type={type(result).__name__} "
           f"result_len={len(result) if isinstance(result, list) else '-'} "
           f"extracted={len(vehicles)} valid={len(valid)} "
           f"sample={[(v['name'], v.get('utc')) for v in vehicles[:5]]}",
@@ -426,14 +443,14 @@ def _fetch_once():
     return vehicles
 
 
-def fetch_vehicles():
+def fetch_vehicles(view_id=VIEW_ID):
     """Lexim ATD me 1 riprovë për gabime kalimtare (rrjet/timeout/5xx).
     Buxheti total: 2 tentativa; gabimet e konfigurimit/autentikimit nuk
     riprovohen. Kthimi i dështimit te thirrësi mbetet i ndershëm."""
     import time as _time
     import urllib.error as _uerr
     try:
-        return _fetch_once()
+        return _fetch_once(view_id)
     except NotConfigured:
         raise
     except RuntimeError:
@@ -442,7 +459,7 @@ def fetch_vehicles():
         print(f"[RADAR P2] leximi dështoi ({type(exc).__name__}: {exc}); "
               f"riprovë pas 2s", flush=True)
         _time.sleep(2)
-        return _fetch_once()
+        return _fetch_once(view_id)
 
 
 
@@ -496,7 +513,7 @@ def report(target_key):
             nxt = approaching[1]
             lines.append(
                 f"⏭ <b>Tjetri pas tij:</b> {_esc(nxt['name'])} · {nxt['zone']} · "
-                f"vlerësim ~{_eta_minutes(nxt, target_progress):.0f} min · "
+                f"vlerësim {_eta_range(nxt, target_progress)} · "
                 f"{_sentence(nxt)}.")
     else:
         lines.append("⏭ Asnjë autobus nuk po i afrohet pikës tënde tani.")
@@ -551,14 +568,27 @@ def _obs_path():
     return folder / "p2_observations.jsonl"
 
 
+_MEM_STATE = None  # pasqyrë në memorie: nëse disku dështon, alarmi nuk
+# përsëritet çdo minutë (spam) brenda jetës së procesit.
+
+
 def _load_state():
+    global _MEM_STATE
     try:
-        return json.loads(_state_path().read_text(encoding="utf-8"))
+        disk = json.loads(_state_path().read_text(encoding="utf-8"))
     except Exception:
-        return {}
+        disk = {}
+    if _MEM_STATE is not None and disk.get("_seq", 0) < _MEM_STATE.get("_seq", 0):
+        return json.loads(json.dumps(_MEM_STATE))  # kopje e thellë
+    return disk
 
 
 def _save_state(state):
+    global _MEM_STATE
+    state = dict(state)
+    state["_seq"] = max(state.get("_seq", 0),
+                         (_MEM_STATE or {}).get("_seq", 0)) + 1
+    _MEM_STATE = json.loads(json.dumps(state))
     try:
         path = _state_path()
         tmp = path.with_suffix(".tmp")
@@ -643,6 +673,11 @@ def weekly_report():
             continue
     if not rows:
         return "🧠 RADAR P2: regjistri është bosh ende."
+    rows = [r for r in rows if isinstance(r, dict)
+            and r.get("name") and isinstance(r.get("ts"), str)
+            and len(r["ts"]) >= 10]
+    if not rows:
+        return "🧠 RADAR P2: regjistri është bosh ende."
     buses = sorted({r["name"] for r in rows})
     days = sorted({r["ts"][:10] for r in rows})
     # Koha mesatare Sauk -> Lake View per autobus/dite nga kalimet e zonave.
@@ -693,10 +728,15 @@ def alarm_check(now=None):
     target_progress, _z, _v, _t = _segment_progress(target["lat"], target["lng"])
     vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     record_observations(vehicles, now)
+    # Alarm vetëm mbi pozicion ≤10 min: një raportim 25-minutësh mund ta
+    # tregojë autobusin afër kur ai ka kaluar tashmë (alarm i rremë).
+    vehicles = [v for v in vehicles if (_age_min(v) or 999) <= 10]
     state = _load_state()
     today = now.date().isoformat()
     if state.get("day") != today:
-        state = {"day": today}
+        # weekly_sent ruhet: resetimi ditor nuk duhet ta fshijë, ndryshe
+        # raporti javor mund të ridërgohet.
+        state = {"day": today, "weekly_sent": state.get("weekly_sent")}
     slot = state.setdefault(target_key, {"alerted": [], "missed": [], "seen_eta": {}})
     messages = []
     pool = [v for v in vehicles if v.get("northbound")] if north_only else vehicles
@@ -711,8 +751,17 @@ def alarm_check(now=None):
     for v in approaching[:2] if _first_alerted else approaching[:1]:
         eta = _eta_minutes(v, target_progress)
         prev_eta = slot.setdefault("alerted_eta", {}).get(v["name"])
-        if (v["name"] in slot["alerted"] and prev_eta is not None
-                and eta >= prev_eta + 4
+        min_eta = slot.setdefault("min_eta", {})
+        if v["name"] in slot["alerted"]:
+            min_eta[v["name"]] = min(min_eta.get(v["name"], eta), eta)
+            if eta <= min_eta[v["name"]] + 2:
+                # u rikuperua: vonesa tjetër njoftohet sërish
+                slot.setdefault("delay_told", [])
+                if v["name"] in slot["delay_told"]:
+                    slot["delay_told"].remove(v["name"])
+        base_eta = min_eta.get(v["name"], prev_eta)
+        if (v["name"] in slot["alerted"] and base_eta is not None
+                and eta >= base_eta + 4
                 and v["name"] not in slot.setdefault("delay_told", [])):
             slot["delay_told"].append(v["name"])
             messages.append((
@@ -728,11 +777,11 @@ def alarm_check(now=None):
             others = [x for x in approaching if x["name"] != v["name"]]
             if others:
                 nxt = (f"\n⏭ Tjetri pas tij: {_esc(others[0]['name'])} "
-                       f"~{_eta_minutes(others[0], target_progress):.0f} min.")
+                       f"{_eta_range(others[0], target_progress)}.")
             messages.append((
                 f"🚌 <b>RADAR P2 — {target['label']}</b>\n"
                 f"Autobusi yt <b>{_esc(v['name'])}</b> është te {v['zone']}, "
-                f"vlerësim ~{eta:.0f} min larg; {_sentence(v)}. "
+                f"vlerësim {_eta_range(v, target_progress)} larg; {_sentence(v)}. "
                 f"Dil drejt stacionit.{nxt}",
                 f"Autobusi është rreth {eta:.0f} minuta larg {target['label']}. Dil tani.",
                 target_key))
@@ -740,14 +789,15 @@ def alarm_check(now=None):
     for v in pool:
         passed = (v["progress_km"] > target_progress + 0.35 if v.get("northbound")
                   else v["progress_km"] < target_progress - 0.35)
-        if (passed and slot.get("seen_eta", {}).get(v["name"], 999) <= 15
+        if (passed and (slot.get("seen_eta", {}).get(v["name"], 999) <= 20
+                        or v["name"] in slot.get("alerted", []))
                 and v["name"] not in slot["missed"]):
             slot["missed"].append(v["name"])
             nxt_txt = "Asnjë autobus tjetër nuk shihet tani drejt pikës tënde."
             if approaching:
                 nxt_txt = (f"Tjetri: <b>{_esc(approaching[0]['name'])}</b> te "
                            f"{approaching[0]['zone']}, vlerësim "
-                           f"~{_eta_minutes(approaching[0], target_progress):.0f} min.")
+                           f"{_eta_range(approaching[0], target_progress)}.")
             messages.append((
                 f"⚠️ <b>RADAR P2:</b> autobusi {_esc(v['name'])} kaloi "
                 f"{target['label']}. {nxt_txt}",
@@ -821,7 +871,7 @@ def report_at(lat, lng):
         eta = _eta_minutes(first, progress)
         lines.append(
             f"⏭ <b>Autobusi më i afërt për ty:</b> {_esc(first['name'])} · "
-            f"{first['zone']} · vlerësim ~{eta:.0f} min deri te zona jote; "
+            f"{first['zone']} · vlerësim {_eta_range(first, progress)} deri te zona jote; "
             f"{_sentence(first)}.")
         if eta <= walk_min:
             lines.append("🔴 Autobusi mbërrin para se të arrish ti në këmbë — "
@@ -832,7 +882,7 @@ def report_at(lat, lng):
             nxt = approaching[1]
             lines.append(
                 f"⏭ <b>Tjetri pas tij:</b> {_esc(nxt['name'])} · {nxt['zone']} · "
-                f"vlerësim ~{_eta_minutes(nxt, progress):.0f} min; {_sentence(nxt)}.")
+                f"vlerësim {_eta_range(nxt, progress)}; {_sentence(nxt)}.")
     else:
         lines.append("⏭ Asnjë autobus nuk po i afrohet pikës tënde tani.")
     lines.append("<i>Minutat janë vlerësime nga pozicioni live; ATD nuk jep ETA zyrtare.</i>")
@@ -842,13 +892,20 @@ def report_at(lat, lng):
 async def synthesize_voice(text):
     """Mesazh zanor shqip (edge-tts, sq-AL-AnilaNeural). Kthen bytes ose None."""
     try:
+        import asyncio as _asyncio
         import edge_tts
-        communicate = edge_tts.Communicate(text, "sq-AL-AnilaNeural")
-        audio = b""
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio += chunk["data"]
-        return audio or None
+
+        async def _collect():
+            communicate = edge_tts.Communicate(text, "sq-AL-AnilaNeural")
+            audio = b""
+            async for chunk in communicate.stream():
+                if chunk["type"] == "audio":
+                    audio += chunk["data"]
+            return audio or None
+
+        # Pa timeout, një edge-tts i varur e ndalte loop-in e alarmit
+        # përgjithmonë (asnjë alarm tjetër atë mbrëmje).
+        return await _asyncio.wait_for(_collect(), timeout=20)
     except Exception:
         return None
 
@@ -877,12 +934,18 @@ def _osm_background(W, H, min_lat, max_lat, min_lng, max_lng, top, bottom, left,
         if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 24:
             return None
         canvas = Image.new("RGB", ((tx1 - tx0 + 1) * 256, (ty1 - ty0 + 1) * 256))
+        import time as _time
+        _deadline = _time.monotonic() + 12  # buxhet total tiles
         for tx in range(tx0, tx1 + 1):
             for ty in range(ty0, ty1 + 1):
+                _left = _deadline - _time.monotonic()
+                if _left <= 0:
+                    return None  # harta pa sfond > alarmi i vonuar
+
                 url = f"https://tile.openstreetmap.org/{z}/{tx}/{ty}.png"
                 req = _urlreq.Request(url, headers={
                     "User-Agent": "RADAR-P2-ErionNezha/1.0 (personal bus map)"})
-                with _urlreq.urlopen(req, timeout=10) as resp:
+                with _urlreq.urlopen(req, timeout=min(4, _left)) as resp:
                     tile = Image.open(_io.BytesIO(resp.read())).convert("RGB")
                 canvas.paste(tile, ((tx - tx0) * 256, (ty - ty0) * 256))
         # preje canvas-in te kufijtë e hartës dhe shkallëzoje te zona e vizatimit
@@ -909,9 +972,11 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
     from PIL import Image, ImageDraw, ImageFont
 
     if vehicles is None:
-        vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid")]
+        vehicles = [enrich(v) for v in fetch_vehicles()
+                    if v.get("valid") and _is_fresh(v)]
     else:
-        vehicles = [enrich(v) for v in vehicles if v.get("valid")]
+        vehicles = [enrich(v) for v in vehicles
+                    if v.get("valid") and _is_fresh(v)]
 
     W, H = 1080, 1400
     img = Image.new("RGB", (W, H), (10, 10, 14))
@@ -1148,8 +1213,15 @@ def render_eta_chart(target_key="lakeview"):
     return buf.getvalue()
 
 
+_WEATHER_CACHE = {"ts": 0.0, "text": ""}
+
+
 def weather_text():
-    """Moti ne Tirane nga Open-Meteo (pa celes); bosh nese deshton."""
+    """Moti ne Tirane nga Open-Meteo (pa celes); bosh nese deshton.
+    Cache 10 min: alarmi nuk pret rrjetin për motin çdo mesazh."""
+    import time as _time
+    if _time.time() - _WEATHER_CACHE["ts"] < 600:
+        return _WEATHER_CACHE["text"]
     try:
         import urllib.request as _urlreq
         url = ("https://api.open-meteo.com/v1/forecast?latitude=41.3275"
@@ -1174,26 +1246,29 @@ def weather_text():
             parts.append(f"mundësi shiu {next_prob:.0f}% në orët e ardhshme ☔")
         else:
             parts.append("pa shi në orët e ardhshme")
-        return "🌦 Moti në Tiranë: " + ", ".join(parts) + "."
+        text = "🌦 Moti në Tiranë: " + ", ".join(parts) + "."
+        _WEATHER_CACHE.update({"ts": _time.time(), "text": text})
+        return text
     except Exception:
-        return ""
+        return _WEATHER_CACHE["text"]  # i fundit i njohur, jo bosh
 
 
 def report_view(view_id):
-    """Linje tjeter e ATD sipas viewid (nga URL-ja e hartes se asaj linje)."""
-    username = os.environ.get("ATD_USERNAME")
-    password = os.environ.get("ATD_PASSWORD")
-    if not username or not password:
-        raise NotConfigured("Lidhja live nuk është konfiguruar.")
-    client = GpsGate()
-    login = client.login(username, password)
-    if isinstance(login, dict) and login.get("error"):
-        raise RuntimeError("Login te ATD dështoi.")
-    vehicles = [enrich(v) for v in extract_vehicles(client.latest_by_view(view_id))
+    """Linje tjeter e ATD sipas viewid (nga URL-ja e hartes se asaj linje).
+    Përdor të njëjtin lexim si P2 (cookie FransonApplicationID + riprovë);
+    zona/drejtimi i korridorit P2 NUK vlejnë për linjë tjetër, prandaj
+    tregohen vetëm shpejtësia dhe mosha e raportimit."""
+    vehicles = [v for v in fetch_vehicles(view_id)
                 if v.get("valid") and _is_fresh(v)]
     if not vehicles:
         return f"🚌 Linja (view {view_id}): asnjë autobus aktiv nuk u lexua tani."
     lines = [f"🚌 <b>Linja ATD — view {view_id}</b> ({len(vehicles)} autobusë aktivë)"]
     for v in sorted(vehicles, key=lambda x: x["name"]):
-        lines.append(f"• {_esc(v['name'])} · {v['zone']} · {_sentence(v)}.")
+        speed = v.get("speed")
+        status = (f"{speed:.0f} km/h" if isinstance(speed, (int, float))
+                  and speed >= 2 else "ndalur")
+        age = _age_min(v)
+        age_txt = f" · raportimi para {age:.0f} min" if age and age > 3 else ""
+        lines.append(f"• {_esc(v['name'])} · {status}{age_txt}.")
+    lines.append("<i>Pozicione live nga ATD.</i>")
     return "\n".join(lines)

@@ -3511,6 +3511,13 @@ async def _reminder_loop(app):
                 except Exception as e:
                     log.warning("kujtesa (%s) s'u dërgua: %s",
                                 act.get("kind"), e)
+                    if act.get("kind") == "pending_digest":
+                        # flamuri u vendos para dërgimit: ktheje mbrapsht
+                        # që kujtesa të riprovohet ciklin tjetër
+                        try:
+                            store.set_setting("last_pending_digest", "")
+                        except Exception:
+                            pass
             # paketa 4: roja javore e linkeve — detyrë më vete
             asyncio.create_task(_link_watchdog_run(app))
         except Exception as e:
@@ -3518,10 +3525,17 @@ async def _reminder_loop(app):
         await asyncio.sleep(1800)
 
 
+_POST_INIT_STARTED = False
+
+
 async def post_init(app):
-    """Regjistrohet në build_app: nis detyrën e kujtesave në sfond."""
-    if app.bot_data.get("_post_init_done"):
+    """Regjistrohet në build_app: nis detyrën e kujtesave në sfond.
+    Guard GLOBAL (jo për app): nëse supervisor-i e rindërton botin pas
+    një dështimi nisjeje, loop-i i alarmit P2 nuk dyfishohet."""
+    global _POST_INIT_STARTED
+    if _POST_INIT_STARTED or app.bot_data.get("_post_init_done"):
         return
+    _POST_INIT_STARTED = True
     app.bot_data["_post_init_done"] = True
     task = asyncio.create_task(_reminder_loop(app))
     asyncio.create_task(_p2_alarm_loop(app))  # RADAR P2 alarmi i mbrëmjes
@@ -4318,17 +4332,18 @@ async def _p2_report(update, target_key):
     import p2_bus
     try:
         text = await _asyncio.to_thread(p2_bus.report, target_key)
-        try:
-            png = await _asyncio.to_thread(p2_bus.render_map_png, target_key)
-            await update.message.reply_photo(photo=io.BytesIO(png))
-        except Exception:
-            log.exception("RADAR P2 map failed")
     except p2_bus.NotConfigured as exc:
         text = f"🚌 RADAR P2: {exc}"
     except Exception:
         log.exception("RADAR P2 report failed")
         text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
+    # Teksti (minutat) i pari — harta me tiles nuk e vonon përgjigjen.
     await update.message.reply_text(text, parse_mode="HTML")
+    try:
+        png = await _asyncio.to_thread(p2_bus.render_map_png, target_key)
+        await update.message.reply_photo(photo=io.BytesIO(png))
+    except Exception:
+        log.exception("RADAR P2 map failed")
 
 
 async def cmd_banka(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4378,7 +4393,11 @@ async def cmd_p2raport(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     import asyncio as _asyncio
     import p2_bus
-    text = await _asyncio.to_thread(p2_bus.weekly_report)
+    try:
+        text = await _asyncio.to_thread(p2_bus.weekly_report)
+    except Exception:
+        log.exception("RADAR P2 /p2raport failed")
+        text = "🧠 RADAR P2: raporti nuk u lexua tani, provo sërish pas pak."
     await update.message.reply_text(text, parse_mode="HTML")
 
 
@@ -4417,12 +4436,7 @@ async def _p2_alarm_loop(app):
                     _all_sent = False
                     log.exception("RADAR P2 alarm send failed")
                     continue
-                try:
-                    png = await asyncio.to_thread(
-                        p2_bus.render_map_png, target_key)
-                    await app.bot.send_photo(ADMIN_ID, photo=io.BytesIO(png))
-                except Exception:
-                    log.exception("RADAR P2 alarm map failed")
+                # Zëri para hartës: tiles e ngadalta nuk e vonojnë alarmin.
                 try:
                     audio = await p2_bus.synthesize_voice(voice_text)
                     if audio:
@@ -4430,6 +4444,12 @@ async def _p2_alarm_loop(app):
                             ADMIN_ID, voice=io.BytesIO(audio))
                 except Exception:
                     log.exception("RADAR P2 alarm voice failed")
+                try:
+                    png = await asyncio.to_thread(
+                        p2_bus.render_map_png, target_key)
+                    await app.bot.send_photo(ADMIN_ID, photo=io.BytesIO(png))
+                except Exception:
+                    log.exception("RADAR P2 alarm map failed")
             if _all_sent:
                 await asyncio.to_thread(p2_bus.commit_pending_state)
             else:
@@ -4497,19 +4517,19 @@ async def p2_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         text = await _asyncio.to_thread(
             p2_bus.report_at, loc.latitude, loc.longitude)
-        try:
-            png = await _asyncio.to_thread(
-                lambda: p2_bus.render_map_png(
-                    pin=(loc.latitude, loc.longitude)))
-            await msg.reply_photo(photo=io.BytesIO(png))
-        except Exception:
-            log.exception("RADAR P2 location map failed")
     except p2_bus.NotConfigured as exc:
         text = f"🚌 RADAR P2: {exc}"
     except Exception:
         log.exception("RADAR P2 location failed")
         text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
     await msg.reply_text(text, parse_mode="HTML")
+    try:
+        png = await _asyncio.to_thread(
+            lambda: p2_bus.render_map_png(
+                pin=(loc.latitude, loc.longitude)))
+        await msg.reply_photo(photo=io.BytesIO(png))
+    except Exception:
+        log.exception("RADAR P2 location map failed")
 
 
 
@@ -4524,6 +4544,8 @@ async def cmd_leviz(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_animation(
             animation=io.BytesIO(gif),
             caption="🚌 RADAR P2 — autobusët në lëvizje (pozicione live).")
+    except p2_bus.NotConfigured as exc:
+        await update.message.reply_text(f"🚌 RADAR P2: {exc}")
     except Exception:
         log.exception("RADAR P2 /leviz failed")
         await update.message.reply_text(
@@ -4549,6 +4571,7 @@ async def cmd_live(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async def _refresh():
         from telegram import InputMediaPhoto
+        fails = 0
         for _ in range(20):
             await _asyncio.sleep(30)
             try:
@@ -4556,11 +4579,21 @@ async def cmd_live(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await msg.edit_media(InputMediaPhoto(
                     media=io.BytesIO(new_png),
                     caption="🚌 RADAR P2 LIVE — përditësohet vetë çdo 30 sekonda."))
+                fails = 0
             except Exception:
-                log.exception("RADAR P2 live refresh failed")
-                break
+                # Një dështim kalimtar nuk e vret LIVE-in; 3 radhazi po.
+                fails += 1
+                log.exception("RADAR P2 live refresh failed (%d/3)", fails)
+                if fails >= 3:
+                    break
 
-    _asyncio.create_task(_refresh())
+    # Një LIVE për chat: /live i ri e zëvendëson të vjetrin (jo dy loop-e
+    # që lexojnë ATD-në paralelisht).
+    _live_tasks = context.application.bot_data.setdefault("_p2_live", {})
+    _old = _live_tasks.get(update.effective_chat.id)
+    if _old and not _old.done():
+        _old.cancel()
+    _live_tasks[update.effective_chat.id] = _asyncio.create_task(_refresh())
 
 
 async def cmd_grafiku(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4572,6 +4605,8 @@ async def cmd_grafiku(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         png = await _asyncio.to_thread(p2_bus.render_eta_chart, target)
         await update.message.reply_photo(photo=io.BytesIO(png))
+    except p2_bus.NotConfigured as exc:
+        await update.message.reply_text(f"🚌 RADAR P2: {exc}")
     except Exception:
         log.exception("RADAR P2 /grafiku failed")
         await update.message.reply_text(
@@ -4591,10 +4626,32 @@ async def cmd_linija(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         text = await _asyncio.to_thread(p2_bus.report_view, int(context.args[0]))
+    except p2_bus.NotConfigured as exc:
+        text = f"🚌 RADAR P2: {exc}"
     except Exception:
         log.exception("RADAR P2 /linja failed")
         text = "🚌 RADAR P2: leximi i linjës dështoi tani, provo sërish pas pak."
     await update.message.reply_text(text, parse_mode="HTML")
+
+async def _on_error(update, context):
+    """Gabimi i pamenaxhuar nuk lë heshtje: log + përgjigje miqësore."""
+    log.exception("gabim i pamenaxhuar", exc_info=context.error)
+    try:
+        msg = update.effective_message if isinstance(update, Update) else None
+        if msg:
+            await msg.reply_text(
+                "😕 Ndodhi një problem i përkohshëm. Provo përsëri pas pak.\n"
+                "😕 A temporary problem occurred. Please try again shortly.")
+    except Exception:
+        pass
+
+
+async def _unknown_command(update, context):
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "Komanda nuk njihet. Shkruaj /start për menunë.\n"
+            "Unknown command. Type /start for the menu.")
+
 
 def build_app():
     if not TOKEN:
@@ -4675,6 +4732,9 @@ def build_app():
     app.add_handler(CallbackQueryHandler(booking_cancel_cb, pattern=r"^book:cancel:[0-9a-f]+$"))
     app.add_handler(CallbackQueryHandler(brief_action_cb, pattern=r"^brief:(proj|agr|reply):[0-9a-f]+$"))
     app.add_handler(CallbackQueryHandler(tour_cb, pattern=r"^tour:"))
+    # komanda e panjohur: përgjigje e qartë, jo heshtje
+    app.add_handler(MessageHandler(filters.COMMAND, _unknown_command))
+    app.add_error_handler(_on_error)
     # i gjithë teksti kalon nga dispatch-i qendror (rrjedha/menu/relay/kyçje)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, fallback_text))
     # mediat (foto/zë/dokumente...) kalojnë nga dispatch-i mediatik (F6)

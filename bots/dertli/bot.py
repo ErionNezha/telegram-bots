@@ -19,8 +19,10 @@ Sekreti merret VETËM nga variabla e ambientit:
   DERTLI_TG_TOKEN — token-i nga @BotFather (i detyrueshëm)
 Kurrë mos shkruaj token-in në kod apo file.
 """
+import asyncio
 import json
 import logging
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -60,6 +62,8 @@ CHAT_URL = "https://dertlibot.netlify.app/.netlify/functions/chat"
 # Kufijtë tanë (më striktë se 30/orë e funksionit, sepse IP-ja ndahet):
 COOLDOWN_S = 25          # sekonda midis dy mesazheve të të njëjtit user
 HOURLY_MAX = 25          # mesazhe maksimum për user brenda 1 ore
+GLOBAL_HOURLY_MAX = 28   # funksioni Netlify: 30/orë për IP; IP-ja ndahet
+                         # nga të gjithë, prandaj buxhet global nën kufi
 HISTORY_MAX = 10         # ruajmë max 10 mesazhe histori për kontekst
 MSG_MAX_LEN = 1500       # funksioni pret mesazhe deri ~2000 karaktere
 
@@ -89,27 +93,71 @@ def _save(path, obj):
     os.replace(tmp, path)
 
 
+def _prune_limits(limits, now):
+    """Hiq përdoruesit pa dërgime në orën e fundit (file-i nuk rritet pafund)."""
+    for u in list(limits):
+        rec = limits.get(u) or {}
+        times = [t for t in rec.get("times", []) if now - t < 3600]
+        if times:
+            limits[u] = {"last": rec.get("last", 0), "times": times}
+        else:
+            limits.pop(u, None)
+    return limits
+
+
 def check_limits(user_id: int):
-    """Kthen (ok: bool, arsye: str|None). Përditëson gjurmimin e dërgimeve."""
+    """Kthen (ok, arsye). VETËM kontrollon — nuk konsumon kuotë.
+    Kuota regjistrohet në dërgim (record_send) dhe kthehet mbrapsht
+    nëse serveri gabon (unrecord_send)."""
     now = time.time()
-    limits = _load(LIMITS_FILE, {})
-    u = str(user_id)
-    rec = limits.get(u, {"last": 0, "times": []})
-    # Pastro dërgimet më të vjetra se 1 orë
-    rec["times"] = [t for t in rec.get("times", []) if now - t < 3600]
+    limits = _prune_limits(_load(LIMITS_FILE, {}), now)
+    rec = limits.get(str(user_id), {"last": 0, "times": []})
     if now - rec.get("last", 0) < COOLDOWN_S:
-        wait = int(COOLDOWN_S - (now - rec["last"]))
+        wait = max(1, math.ceil(COOLDOWN_S - (now - rec["last"])))
         return False, f"⏳ Prit {wait} sekonda para mesazhit tjetër, të lutem."
     if len(rec["times"]) >= HOURLY_MAX:
         return False, (
             "⏳ Ke arritur kufirin e mesazheve për këtë orë. "
             "Pusho pak dhe provo përsëri më vonë."
         )
-    rec["last"] = now
-    rec["times"].append(now)
-    limits[u] = rec
-    _save(LIMITS_FILE, limits)
+    global_times = sum(len(r.get("times", [])) for r in limits.values())
+    if global_times >= GLOBAL_HOURLY_MAX:
+        return False, (
+            "⏳ Shërbimi është shumë i ngarkuar këtë orë. "
+            "Provo përsëri pas pak, të lutem."
+        )
     return True, None
+
+
+def record_send(user_id: int):
+    now = time.time()
+    limits = _prune_limits(_load(LIMITS_FILE, {}), now)
+    rec = limits.get(str(user_id), {"last": 0, "times": []})
+    rec["last"] = now
+    rec["times"] = rec.get("times", []) + [now]
+    limits[str(user_id)] = rec
+    try:
+        _save(LIMITS_FILE, limits)
+    except Exception:
+        log.warning("ruajtja e kufijve dështoi")
+
+
+def unrecord_send(user_id: int):
+    """Kthen mbrapsht kuotën e fundit (serveri gaboi, jo përdoruesi)."""
+    now = time.time()
+    limits = _prune_limits(_load(LIMITS_FILE, {}), now)
+    rec = limits.get(str(user_id))
+    if rec and rec.get("times"):
+        rec["times"] = rec["times"][:-1]
+        rec["last"] = rec["times"][-1] if rec["times"] else 0
+        if rec["times"]:
+            limits[str(user_id)] = rec
+        else:
+            limits.pop(str(user_id), None)
+        try:
+            _save(LIMITS_FILE, limits)
+        except Exception:
+            pass
 
 
 def get_history(user_id: int):
@@ -117,11 +165,20 @@ def get_history(user_id: int):
 
 
 def push_history(user_id: int, role: str, content: str):
+    push_exchange(user_id, [(role, content)])
+
+
+def push_exchange(user_id: int, pairs):
+    """Një shkrim i vetëm për çiftin pyetje/përgjigje (jo dy)."""
     hist = _load(HIST_FILE, {})
     h = hist.get(str(user_id), [])
-    h.append({"role": role, "content": content[:MSG_MAX_LEN]})
+    for role, content in pairs:
+        h.append({"role": role, "content": content[:MSG_MAX_LEN]})
     hist[str(user_id)] = h[-HISTORY_MAX:]
-    _save(HIST_FILE, hist)
+    try:
+        _save(HIST_FILE, hist)
+    except Exception:
+        log.warning("ruajtja e historisë dështoi")
 
 
 def clear_history(user_id: int):
@@ -211,17 +268,51 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     history = get_history(user.id) + [{"role": "user", "content": text}]
     history = history[-HISTORY_MAX:]
 
-    await update.message.chat.send_action(ChatAction.TYPING)
-    reply, err = await ask_dertli(history)
+    async def _typing():
+        try:
+            while True:
+                await update.message.chat.send_action(ChatAction.TYPING)
+                await asyncio.sleep(4)
+        except Exception:
+            pass
+
+    record_send(user.id)
+    _typing_task = asyncio.create_task(_typing())
+    try:
+        reply, err = await ask_dertli(history)
+    finally:
+        _typing_task.cancel()
     if err:
+        unrecord_send(user.id)
         await update.message.reply_text(FRIENDLY_ERRORS[err])
         return
 
-    push_history(user.id, "user", text)
-    push_history(user.id, "assistant", reply)
+    push_exchange(user.id, [("user", text), ("assistant", reply)])
     # Telegram-i pret max 4096 karaktere për mesazh — ndajmë nëse duhet
     for i in range(0, len(reply), 4000):
         await update.message.reply_text(reply[i:i + 4000])
+
+
+async def cmd_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Komanda nuk njihet. Komandat: /ndihme · /pastro — "
+        "ose thjesht më shkruaj një mesazh. 💬")
+
+
+async def on_non_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Për momentin kuptoj vetëm mesazhe me tekst. "
+        "Shkruaj pyetjen tënde dhe të përgjigjem. 💬")
+
+
+async def on_error(update, context):
+    log.exception("gabim i pamenaxhuar", exc_info=context.error)
+    try:
+        if isinstance(update, Update) and update.effective_message:
+            await update.effective_message.reply_text(
+                "😕 Ndodhi një problem i përkohshëm. Provo përsëri pas pak.")
+    except Exception:
+        pass
 
 
 def build_app():
@@ -236,6 +327,11 @@ def build_app():
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("pastro", cmd_clear))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
+    app.add_handler(MessageHandler(
+        ~filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        on_non_text))
+    app.add_error_handler(on_error)
     log.info("Dertli Bot (Telegram) u ndez.")
     return app
 
