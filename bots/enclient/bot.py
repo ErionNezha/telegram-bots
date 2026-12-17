@@ -4653,6 +4653,20 @@ async def _unknown_command(update, context):
             "Unknown command. Type /start for the menu.")
 
 
+
+async def cmd_linjat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /linjat — zbulimi automatik i linjave te ATD."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(p2_bus.discover_views)
+    except Exception:
+        log.exception("RADAR P2 /linjat failed")
+        text = "🚌 RADAR P2: zbulimi i linjave dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML")
+
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
@@ -4697,6 +4711,7 @@ def build_app():
     app.add_handler(CommandHandler("live", cmd_live))  # RADAR P2
     app.add_handler(CommandHandler("grafiku", cmd_grafiku))  # RADAR P2
     app.add_handler(CommandHandler("linja", cmd_linija))  # RADAR P2
+    app.add_handler(CommandHandler("linjat", cmd_linjat))  # RADAR P2
     app.add_handler(MessageHandler(
         filters.Regex(r"^(🚌 Banka|🚌 Lake View|🗺 Harta live|🧠 Raporti javor|📍 Ku jam unë)$"),
         p2_button))  # RADAR P2 butonat

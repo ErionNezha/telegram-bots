@@ -720,6 +720,12 @@ def weekly_report():
                      f"({len(durations)} udhëtime të matura)")
     else:
         lines.append("⏱ Sauk → Lake View: ende pa udhëtim të plotë të matur.")
+    acc = accuracy_summary()
+    if acc:
+        lines.append(acc)
+    head = headway_summary()
+    if head:
+        lines.append(head)
     return "\n".join(lines)
 
 
@@ -784,8 +790,9 @@ def alarm_check(now=None):
                 f"{_eta_range(v, target_progress)} larg (te {v['zone']}).",
                 f"Autobusi u vonua. Tani rreth {eta:.0f} minuta larg.",
                 target_key))
-        if eta <= 10 and v["name"] not in slot["alerted"]:
+        if eta <= walk_minutes(target_key) + 5 and v["name"] not in slot["alerted"]:
             slot.setdefault("alerted_eta", {})[v["name"]] = eta
+            slot.setdefault("alerted_at", {})[v["name"]] = now.isoformat()
             slot["alerted"].append(v["name"])
             nxt = ""
             others = [x for x in approaching if x["name"] != v["name"]]
@@ -796,7 +803,9 @@ def alarm_check(now=None):
                 f"🚌 <b>RADAR P2 — {target['label']}</b>\n"
                 f"Autobusi yt <b>{_esc(v['name'])}</b> është te {v['zone']}, "
                 f"vlerësim {_eta_range(v, target_progress)} larg; {_sentence(v)}. "
-                f"Dil drejt stacionit.{nxt}",
+                f"Dil drejt stacionit.{nxt}"
+                + (("\n" + traffic_note(vehicles, target_key))
+                   if traffic_note(vehicles, target_key) else ""),
                 f"Autobusi është rreth {eta:.0f} minuta larg {target['label']}. Dil tani.",
                 target_key))
     # Detektori i humbjes: autobusi qe ishte afer kaloi piken.
@@ -807,11 +816,23 @@ def alarm_check(now=None):
                         or v["name"] in slot.get("alerted", []))
                 and v["name"] not in slot["missed"]):
             slot["missed"].append(v["name"])
+            _alerted_at = slot.get("alerted_at", {}).get(v["name"])
+            _predicted = slot.get("alerted_eta", {}).get(v["name"])
+            if _alerted_at and _predicted is not None:
+                try:
+                    _actual = (now - _dt.datetime.fromisoformat(
+                        _alerted_at)).total_seconds() / 60.0
+                    record_accuracy(target_key, v["name"], _predicted, _actual)
+                except Exception:
+                    pass
             nxt_txt = "Asnjë autobus tjetër nuk shihet tani drejt pikës tënde."
             if approaching:
                 nxt_txt = (f"Tjetri: <b>{_esc(approaching[0]['name'])}</b> te "
                            f"{approaching[0]['zone']}, vlerësim "
                            f"{_eta_range(approaching[0], target_progress)}.")
+                if _eta_minutes(approaching[0], target_progress) > 15:
+                    nxt_txt += (" Tjetri është larg — ia vlen të ecësh "
+                                "ose të marrësh taksi.")
             messages.append((
                 f"⚠️ <b>RADAR P2:</b> autobusi {_esc(v['name'])} kaloi "
                 f"{target['label']}. {nxt_txt}",
@@ -1285,4 +1306,130 @@ def report_view(view_id):
         age_txt = f" · raportimi para {age:.0f} min" if age and age > 3 else ""
         lines.append(f"• {_esc(v['name'])} · {status}{age_txt}.")
     lines.append("<i>Pozicione live nga ATD.</i>")
+    return "\n".join(lines)
+
+
+def _accuracy_path():
+    return _obs_path().with_name("p2_accuracy.jsonl")
+
+
+def record_accuracy(target_key, bus_name, predicted_min, actual_min):
+    """1) Saktësia e matur: parashikimi kundrejt mbërritjes reale."""
+    try:
+        row = {"ts": _dt.datetime.now(_TZ).isoformat(),
+               "target": target_key, "bus": bus_name,
+               "predicted_min": round(predicted_min, 1),
+               "actual_min": round(actual_min, 1),
+               "error_min": round(actual_min - predicted_min, 1)}
+        with open(_accuracy_path(), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def accuracy_summary():
+    path = _accuracy_path()
+    if not path.exists():
+        return ""
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    if not rows:
+        return ""
+    errors = [abs(r["error_min"]) for r in rows if isinstance(r.get("error_min"), (int, float))]
+    if not errors:
+        return ""
+    return (f"🎯 Saktësia e alarmeve: gabimi mesatar ±{sum(errors)/len(errors):.1f} min "
+            f"({len(errors)} mbërritje të matura)")
+
+
+def walk_minutes(target_key):
+    """2) Koha personale e ecjes deri te stacioni (env, parazgjedhje 5)."""
+    key = "WALK_MIN_BANKA" if target_key == "banka" else "WALK_MIN_LAKEVIEW"
+    try:
+        return max(1.0, float(os.environ.get(key, "5")))
+    except Exception:
+        return 5.0
+
+
+def traffic_note(vehicles, target_key):
+    """3) Zbulimi i trafikut: shpejtësi mesatare shumë e ulët pranë pikës."""
+    zone = "Zogu I" if target_key == "banka" else "Kristo Luarasi / Kosovarëve"
+    speeds = [v["speed"] for v in vehicles
+              if v.get("zone") == zone and isinstance(v.get("speed"), (int, float))]
+    if speeds and sum(speeds) / len(speeds) < 5:
+        return f"🚦 Trafik te {zone} (~{sum(speeds)/len(speeds):.0f} km/h) — autobusi mund të vonohet."
+    return ""
+
+
+def headway_summary():
+    """6) Orari i vërtetë: çdo sa minuta kalon autobusi, nga vëzhgimet."""
+    path = _obs_path()
+    if not path.exists():
+        return ""
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    out = []
+    for zone in ("Banka / Sheshi Skënderbej", "Lake View"):
+        seen = {}
+        for r in rows:
+            if r.get("zone") == zone and r.get("name"):
+                seen.setdefault(r["name"], r["ts"])
+        times = sorted(seen.values())
+        gaps = []
+        for a, b in zip(times, times[1:]):
+            try:
+                gap = (_dt.datetime.fromisoformat(b)
+                       - _dt.datetime.fromisoformat(a)).total_seconds() / 60.0
+            except Exception:
+                continue
+            if 3 <= gap <= 90:
+                gaps.append(gap)
+        if gaps:
+            out.append(f"🕐 {zone}: autobusi çdo ~{sum(gaps)/len(gaps):.0f} min "
+                       f"mesatarisht ({len(gaps)} intervale të matura)")
+    return "\n".join(out)
+
+
+def discover_views():
+    """5) Zbulimi automatik i linjave të tjera të ATD (GetViews)."""
+    username = os.environ.get("ATD_USERNAME")
+    password = os.environ.get("ATD_PASSWORD")
+    if not username or not password:
+        raise NotConfigured("Lidhja live nuk është konfiguruar.")
+    client = GpsGate()
+    login = client.login(username, password)
+    if isinstance(login, dict) and login.get("error"):
+        raise RuntimeError("Login te ATD dështoi.")
+    payload = client.call(f"{BASE}/comGpsGate/rpc/Directory", "GetViews", {})
+    views = []
+
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            vid = node.get("id") or node.get("iViewID") or node.get("viewId")
+            name = node.get("name") or node.get("strName")
+            if isinstance(vid, int) and name:
+                views.append((vid, str(name)))
+            for value in node.values():
+                walk(value)
+
+    walk(payload)
+    seen = {}
+    for vid, name in views:
+        seen.setdefault(vid, name)
+    if not seen:
+        return "🚌 Asnjë linjë tjetër nuk u zbulua automatikisht nga ATD."
+    lines = ["🚌 <b>Linjat e ATD të zbuluara</b>"]
+    for vid in sorted(seen):
+        lines.append(f"• /linja {vid} — {_esc(seen[vid])}")
     return "\n".join(lines)
