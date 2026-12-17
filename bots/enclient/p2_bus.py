@@ -806,7 +806,8 @@ def alarm_check(now=None):
                 f"Dil drejt stacionit.{nxt}"
                 + (("\n" + traffic_note(vehicles, target_key))
                    if traffic_note(vehicles, target_key) else ""),
-                f"Autobusi është rreth {eta:.0f} minuta larg {target['label']}. Dil tani.",
+                ("Autobusi po vjen. Dil tani." if eta <= 2 else
+                 f"Autobusi është rreth {eta:.0f} minuta larg {target['label']}. Dil tani."),
                 target_key))
     # Detektori i humbjes: autobusi qe ishte afer kaloi piken.
     for v in pool:
@@ -1046,6 +1047,8 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
     draw.line([(48, 138), (W - 48, 138)], fill=gold, width=3)
     draw.text((48, 100), f"Pozicione reale nga ATD · {now:%d.%m.%Y %H:%M:%S}",
               font=font(27), fill=muted)
+    if now.hour >= 18 or now.hour < 6:
+        draw.rectangle([0, 140, W, H], fill=(6, 8, 18))
     # shigjeta e veriut
     draw.polygon([(W - 90, 40), (W - 70, 95), (W - 110, 95)], fill=gold)
     draw.text((W - 102, 100), "V", font=font(30, True), fill=gold)
@@ -1117,6 +1120,17 @@ def render_map_png(target_key=None, vehicles=None, pin=None):
         speed = v.get("speed")
         stopped = not (isinstance(speed, (int, float)) and speed >= 2)
         color = grey if stopped else (green if v.get("northbound") else orange)
+        # gjurma e drites: pika qe zbehen pas autobusit, sipas drejtimit real
+        heading = v.get("heading")
+        if not stopped and isinstance(heading, (int, float)):
+            import math as _math
+            rad = _math.radians(heading)
+            for i in range(1, 7):
+                tx = x - _math.sin(rad) * i * 16
+                ty = y + _math.cos(rad) * i * 16
+                r = max(2, 9 - i)
+                fade = tuple(int(c * (1 - i / 8)) for c in color)
+                draw.ellipse([tx - r, ty - r, tx + r, ty + r], fill=fade)
         draw.ellipse([x - 27, y - 27, x + 27, y + 27], outline=color, width=3)
         draw.ellipse([x - 20, y - 20, x + 20, y + 20], fill=color,
                      outline=(10, 10, 14), width=4)
@@ -1432,4 +1446,79 @@ def discover_views():
     lines = ["🚌 <b>Linjat e ATD të zbuluara</b>"]
     for vid in sorted(seen):
         lines.append(f"• /linja {vid} — {_esc(seen[vid])}")
+    return "\n".join(lines)
+
+
+def render_metro_png(vehicles=None):
+    """6) Linja si vijë metroje: stacionet si pika ari, autobusët mes tyre."""
+    from PIL import Image, ImageDraw
+    vehicles = vehicles if vehicles is not None else [
+        enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    W, H = 1080, 1600
+    img = Image.new("RGB", (W, H), (10, 10, 12))
+    d = ImageDraw.Draw(img)
+    gold, white, dim = (212, 175, 55), (240, 240, 235), (150, 150, 145)
+    try:
+        from PIL import ImageFont
+        title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 54)
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 34)
+        small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
+    except Exception:
+        title = font = small = None
+    d.text((60, 50), "◆ RADAR P2 — LINJA", fill=gold, font=title)
+    d.text((60, 125), _dt.datetime.now(_TZ).strftime("%d.%m.%Y %H:%M"),
+           fill=dim, font=small)
+    x = 180
+    top, bottom = 230, H - 140
+    d.line([(x, top), (x, bottom)], fill=gold, width=10)
+    zones = list(ZONES)
+    step = (bottom - top) / max(1, len(zones) - 1)
+    zone_y = {}
+    for i, (name, _la, _ln) in enumerate(zones):
+        y = bottom - i * step
+        zone_y[name] = y
+        d.ellipse([x - 18, y - 18, x + 18, y + 18], fill=(10, 10, 12),
+                  outline=gold, width=6)
+        d.text((x + 45, y - 20), name, fill=white, font=font)
+    for v in vehicles:
+        y = zone_y.get(v.get("zone"))
+        if y is None:
+            continue
+        color = (80, 220, 120) if v.get("northbound") else (240, 160, 60)
+        bx = x - 70 if v.get("northbound") else x + 70
+        d.ellipse([bx - 26, y - 26, bx + 26, y + 26], fill=color)
+        arrow = "↑" if v.get("northbound") else "↓"
+        d.text((bx - 14, y - 20), arrow, fill=(10, 10, 12), font=font)
+        label = f"{v['name'].replace(' P2','').replace('-P2','').strip()} · {v.get('speed',0):.0f} km/h"
+        lx = bx - 330 if v.get("northbound") else bx + 40
+        d.text((max(10, lx), y - 58), label, fill=color, font=small)
+    d.text((60, H - 70), "Krijuar nga Erion Nezha", fill=dim, font=small)
+    out = _obs_path().with_name("p2-metro.png")
+    img.save(out)
+    return out
+
+
+def trip_card():
+    """4) Karta e udhëtimit: nga matjet reale të saktësisë."""
+    path = _accuracy_path()
+    if not path.exists():
+        return ("🎫 <b>Udhëtimi yt</b>\nEnde asnjë udhëtim i matur. "
+                "Karta mbushet nga alarmet reale të mëngjesit/mbrëmjes.")
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    if not rows:
+        return "🎫 <b>Udhëtimi yt</b>\nEnde asnjë udhëtim i matur."
+    waits = [r["actual_min"] for r in rows if isinstance(r.get("actual_min"), (int, float))]
+    last = rows[-1]
+    lines = ["🎫 <b>Udhëtimi yt — RADAR P2</b>",
+             f"🚌 Udhëtime të matura: {len(rows)}",
+             f"⏱ Pritja mesatare: ~{sum(waits)/len(waits):.0f} min",
+             f"🏆 Pritja më e shkurtër: ~{min(waits):.0f} min",
+             f"📍 I fundit: {last.get('bus','')} te {last.get('target','')} "
+             f"(parashikim ~{last.get('predicted_min',0):.0f} min, "
+             f"real ~{last.get('actual_min',0):.0f} min)"]
     return "\n".join(lines)

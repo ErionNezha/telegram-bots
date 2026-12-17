@@ -4667,6 +4667,29 @@ async def cmd_linjat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "🚌 RADAR P2: zbulimi i linjave dështoi tani, provo sërish pas pak."
     await update.message.reply_text(text, parse_mode="HTML")
 
+
+async def cmd_metro(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /metro — linja si vije metroje premium."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        path = await _asyncio.to_thread(p2_bus.render_metro_png)
+        with open(path, "rb") as fh:
+            await update.message.reply_photo(fh, caption="◆ RADAR P2 — linja si metro")
+    except Exception:
+        log.exception("RADAR P2 /metro failed")
+        await update.message.reply_text("🚌 RADAR P2: pamja metro dështoi tani, provo sërish pas pak.")
+
+
+async def cmd_udhetimi(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /udhetimi — karta e udhetimit tend."""
+    if not is_admin(update.effective_user):
+        return
+    import p2_bus
+    await update.message.reply_text(p2_bus.trip_card(), parse_mode="HTML")
+
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
@@ -4712,6 +4735,8 @@ def build_app():
     app.add_handler(CommandHandler("grafiku", cmd_grafiku))  # RADAR P2
     app.add_handler(CommandHandler("linja", cmd_linija))  # RADAR P2
     app.add_handler(CommandHandler("linjat", cmd_linjat))  # RADAR P2
+    app.add_handler(CommandHandler("metro", cmd_metro))  # RADAR P2
+    app.add_handler(CommandHandler("udhetimi", cmd_udhetimi))  # RADAR P2
     app.add_handler(MessageHandler(
         filters.Regex(r"^(🚌 Banka|🚌 Lake View|🗺 Harta live|🧠 Raporti javor|📍 Ku jam unë)$"),
         p2_button))  # RADAR P2 butonat
