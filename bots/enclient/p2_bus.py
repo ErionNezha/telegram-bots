@@ -314,6 +314,21 @@ def _sentence(vehicle):
         return f"është ndalur tani (drejtimi i fundit: {direction}{age_txt})"
     return f"{direction}, shpejtësia nuk dihet{age_txt}"
 
+def _boarding_direction_ok(vehicle, target_key):
+    """Drejtimi i hipjes sipas anës së vërtetë të stacionit (verifikuar
+    live 2026-12-16, 10 lexime): te Banka hipet vetëm autobusi drejt
+    jugut (ana perëndimore e Sheshit); drejt veriut kalon nga ana
+    lindore (Rruga George W. Bush) dhe nuk ndalon në anën e Erionit.
+    Te Lake View hipet vetëm autobusi drejt veriut/qendrës. Drejtimi
+    i panjohur (pa heading) përjashtohet — siç bënte Lake View — që
+    alarmi të mos bjerë për autobusin e gabuar."""
+    if target_key == "banka":
+        return vehicle.get("northbound") is False
+    if target_key == "lakeview":
+        return vehicle.get("northbound") is True
+    return True
+
+
 def _approaching(vehicle, target_progress):
     """A po i afrohet pikes se hipjes sipas progresit dhe drejtimit?"""
     if vehicle.get("northbound") is True:
@@ -485,9 +500,8 @@ def report(target_key):
     if not vehicles:
         return "🚌 RADAR P2: asnjë autobus aktiv nuk u lexua tani."
 
-    approaching = [v for v in vehicles if _approaching(v, target_progress)]
-    if target_key == "lakeview":
-        approaching = [v for v in approaching if v.get("northbound")]
+    approaching = [v for v in vehicles if _approaching(v, target_progress)
+                   and _boarding_direction_ok(v, target_key)]
     approaching.sort(key=lambda v: _eta_minutes(v, target_progress))
 
     lines = [f"🚌 <b>RADAR P2 — {target['label']}</b>",
@@ -531,8 +545,8 @@ def report(target_key):
             lines.append("   · —")
         for v in zone_buses:
             eta_txt = ""
-            if _approaching(v, target_progress) and (
-                    target_key != "lakeview" or v.get("northbound")):
+            if _approaching(v, target_progress) and \
+                    _boarding_direction_ok(v, target_key):
                 eta_txt = f" · {_eta_range(v, target_progress)} te ti"
             lines.append(
                 f"   🚌 {_esc(v['name'])} {_sentence(v)}{eta_txt}.")
@@ -712,16 +726,16 @@ def weekly_report():
 def alarm_check(now=None):
     """Alarmet automatike + detektori i humbjes. Kthen lista mesazhesh
     (tekst, zë, target_key) për adminin. Vetëm e hënë–e premte:
-    mëngjes 07:20–08:30 te Banka (çdo drejtim që i afrohet),
+    mëngjes 07:20–08:30 te Banka (vetëm drejt jugut — ana perëndimore),
     mbrëmje 17:00–18:30 te Lake View (vetëm drejt qendrës)."""
     now = now or _dt.datetime.now(_TZ)
     if now.weekday() >= 5:
         return []
     minutes = now.hour * 60 + now.minute
     if 7 * 60 + 20 <= minutes <= 8 * 60 + 30:
-        target_key, north_only = "banka", False
+        target_key = "banka"
     elif 17 * 60 <= minutes <= 18 * 60 + 30:
-        target_key, north_only = "lakeview", True
+        target_key = "lakeview"
     else:
         return []
     target = TARGETS[target_key]
@@ -739,7 +753,7 @@ def alarm_check(now=None):
         state = {"day": today, "weekly_sent": state.get("weekly_sent")}
     slot = state.setdefault(target_key, {"alerted": [], "missed": [], "seen_eta": {}})
     messages = []
-    pool = [v for v in vehicles if v.get("northbound")] if north_only else vehicles
+    pool = [v for v in vehicles if _boarding_direction_ok(v, target_key)]
     approaching = sorted(
         [v for v in pool if _approaching(v, target_progress)],
         key=lambda v: _eta_minutes(v, target_progress))
@@ -1159,7 +1173,7 @@ def render_eta_chart(target_key="lakeview"):
     vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
     approaching = sorted(
         [v for v in vehicles if _approaching(v, target_progress)
-         and (target_key != "lakeview" or v.get("northbound"))],
+         and _boarding_direction_ok(v, target_key)],
         key=lambda v: _eta_minutes(v, target_progress))
     W, H = 1080, 620
     img = Image.new("RGB", (W, H), (10, 10, 14))
