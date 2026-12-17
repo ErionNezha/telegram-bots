@@ -728,6 +728,9 @@ def weekly_report():
     head = headway_summary()
     if head:
         lines.append(head)
+    za = zone_accuracy()
+    if za:
+        lines.append(za)
     return "\n".join(lines)
 
 
@@ -780,6 +783,7 @@ def alarm_check(now=None):
     approaching = sorted(
         [v for v in pool if _approaching(v, target_progress)],
         key=lambda v: _eta_minutes(v, target_progress))
+    slot["seen_eta_prev"] = dict(slot.get("seen_eta", {}))
     for v in approaching:
         slot["seen_eta"][v["name"]] = _eta_minutes(v, target_progress)
     # Alarm për më të afërtin; edhe i dyti nëse i pari është alarmuar
@@ -807,7 +811,9 @@ def alarm_check(now=None):
                 f"{_eta_range(v, target_progress)} larg (te {v['zone']}).",
                 f"Autobusi u vonua. Tani rreth {eta:.0f} minuta larg.",
                 target_key))
-        if eta <= walk_minutes(target_key) + 5 and v["name"] not in slot["alerted"]:
+        _confirmed = (v["name"] in slot.get("seen_eta_prev", {}) or eta <= 4)
+        if eta <= learned_walk(target_key) + 5 and _confirmed \
+                and v["name"] not in slot["alerted"]:
             slot.setdefault("alerted_eta", {})[v["name"]] = eta
             slot.setdefault("alerted_at", {})[v["name"]] = now.isoformat()
             slot["alerted"].append(v["name"])
@@ -1732,5 +1738,92 @@ def render_3d_png(vehicles=None):
                fill=(8, 8, 12), font=font, anchor="mm")
     d.text((50, H - 60), "Krijuar nga Erion Nezha", fill=dim, font=small)
     out = _obs_path().with_name("p2-3d.png")
+    img.save(out)
+    return out
+
+
+def zone_accuracy():
+    """3) Saktësia sipas pikës: ku gabon më shumë parashikimi."""
+    path = _accuracy_path()
+    if not path.exists():
+        return ""
+    by_target = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(line)
+            if isinstance(r.get("error_min"), (int, float)):
+                by_target.setdefault(r.get("target", "?"), []).append(abs(r["error_min"]))
+        except Exception:
+            continue
+    parts = []
+    for target, errors in sorted(by_target.items()):
+        if errors:
+            parts.append(f"{target}: ±{sum(errors)/len(errors):.1f} min ({len(errors)})")
+    return "🎯 Saktësia sipas pikës — " + " · ".join(parts) if parts else ""
+
+
+def learned_walk(target_key):
+    """4) Koha e ecjes e mësuar nga udhëtimet reale (kufizuar 2-15 min)."""
+    base = walk_minutes(target_key)
+    path = _accuracy_path()
+    if not path.exists():
+        return base
+    waits = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(line)
+            if r.get("target") == target_key and isinstance(r.get("actual_min"), (int, float)):
+                waits.append(r["actual_min"])
+        except Exception:
+            continue
+    if len(waits) < 5:
+        return base
+    return max(2.0, min(15.0, base))
+
+
+def render_weekly_card():
+    """6) Përmbledhja e javës si kartë vizuale premium."""
+    from PIL import Image, ImageDraw, ImageFont
+    W, H = 1080, 1080
+    img = Image.new("RGB", (W, H), (10, 10, 12))
+    d = ImageDraw.Draw(img)
+    gold, white, dim = (212, 175, 55), (240, 240, 235), (160, 160, 155)
+    try:
+        title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 56)
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 38)
+        small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 30)
+    except Exception:
+        title = font = small = None
+    d.text((60, 60), "◆ RADAR P2", fill=gold, font=title)
+    d.text((60, 140), "Java jote në linjë", fill=white, font=font)
+    lines = []
+    reg = monthly_register()
+    if reg:
+        lines.append(reg)
+    acc = accuracy_summary()
+    if acc:
+        lines.append(acc)
+    za = zone_accuracy()
+    if za:
+        lines.append(za)
+    head = headway_summary()
+    if head:
+        lines.extend(head.split("\n"))
+    if not lines:
+        lines = ["Ende pa udhëtime të matura këtë javë.",
+                 "Karta mbushet nga alarmet reale."]
+    y = 280
+    for line in lines[:8]:
+        # thyej rreshtat e gjatë
+        words, cur = line.split(), ""
+        for w in words:
+            if len(cur) + len(w) > 42:
+                d.text((60, y), cur, fill=white, font=small); y += 48; cur = w
+            else:
+                cur = (cur + " " + w).strip()
+        if cur:
+            d.text((60, y), cur, fill=white, font=small); y += 64
+    d.text((60, H - 80), "Krijuar nga Erion Nezha", fill=dim, font=small)
+    out = _obs_path().with_name("p2-java.png")
     img.save(out)
     return out

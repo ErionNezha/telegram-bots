@@ -4332,6 +4332,8 @@ def _p2_keyboard():
          InlineKeyboardButton("🌊 Lake View", callback_data="p2:lakeview")],
         [InlineKeyboardButton("🚇 Metro", callback_data="p2:metro"),
          InlineKeyboardButton("🎫 Udhëtimi", callback_data="p2:udhetimi")],
+        [InlineKeyboardButton("✅ E mora autobusin", callback_data="p2:emora"),
+         InlineKeyboardButton("🗓 Java ime", callback_data="p2:java")],
         [InlineKeyboardButton("◆ RADAR P2 Premium",
                               web_app=WebAppInfo(url="https://radar-p2-live.netlify.app"))],
     ])
@@ -4355,6 +4357,19 @@ async def _p2_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             path = await _asyncio.to_thread(p2_bus.render_metro_png)
             with open(path, "rb") as fh:
                 await query.message.reply_photo(fh, caption="◆ RADAR P2 — linja si metro",
+                                                reply_markup=_p2_keyboard())
+        elif action == "emora":
+            import datetime as _dt
+            hour = _dt.datetime.now().hour
+            target = "banka" if hour < 12 else "lakeview"
+            p2_bus.record_accuracy(target, "manual", 0, 0)
+            await query.message.reply_text(
+                "✅ U regjistrua. Udhëtim të mbarë, Erion!",
+                reply_markup=_p2_keyboard())
+        elif action == "java":
+            path = await _asyncio.to_thread(p2_bus.render_weekly_card)
+            with open(path, "rb") as fh:
+                await query.message.reply_photo(fh, caption="◆ RADAR P2 — java jote",
                                                 reply_markup=_p2_keyboard())
         elif action == "udhetimi":
             await query.message.reply_text(p2_bus.trip_card(), parse_mode="HTML",
