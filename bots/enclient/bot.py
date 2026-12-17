@@ -4743,6 +4743,78 @@ async def cmd_udhetimi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     import p2_bus
     await update.message.reply_text(p2_bus.trip_card(), parse_mode="HTML")
 
+
+async def cmd_statistika(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(p2_bus.line_stats)
+    except Exception:
+        log.exception("RADAR P2 /statistika failed")
+        text = "📊 RADAR P2: statistikat dështuan tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=_p2_keyboard())
+
+
+async def cmd_eksport(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    import p2_bus
+    try:
+        path = p2_bus.export_register_csv()
+        with open(path, "rb") as fh:
+            await update.message.reply_document(fh, filename="p2-udhetimet.csv",
+                                                caption="◆ RADAR P2 — regjistri i udhëtimeve")
+    except Exception:
+        log.exception("RADAR P2 /eksport failed")
+        await update.message.reply_text("📒 RADAR P2: eksporti dështoi tani, provo sërish pas pak.")
+
+
+async def cmd_harta3d(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        path = await _asyncio.to_thread(p2_bus.render_3d_png)
+        with open(path, "rb") as fh:
+            await update.message.reply_photo(fh, caption="◆ RADAR P2 — korridori 3D",
+                                             reply_markup=_p2_keyboard())
+    except Exception:
+        log.exception("RADAR P2 /harta3d failed")
+        await update.message.reply_text("🚌 RADAR P2: pamja 3D dështoi tani, provo sërish pas pak.")
+
+
+async def cmd_shtepi(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Alarmi i kthimit: autobusi drejt jugut nga Lake View/Banka."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(p2_bus.report, "banka")
+        arr = await _asyncio.to_thread(p2_bus.arrival_prediction, "banka")
+        if arr:
+            text += "\n" + arr
+    except Exception:
+        log.exception("RADAR P2 /shtepi failed")
+        text = "🏠 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=_p2_keyboard())
+
+
+async def cmd_ku(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Butoni me nje prekje: dergo vendndodhjen, merr autobusin me te afert."""
+    if not is_admin(update.effective_user):
+        return
+    from telegram import KeyboardButton, ReplyKeyboardMarkup
+    kb = ReplyKeyboardMarkup(
+        [[KeyboardButton("📍 Ku jam unë", request_location=True)]],
+        resize_keyboard=True, one_time_keyboard=True)
+    await update.message.reply_text(
+        "Prek butonin dhe të them autobusin më të afërt + ecjen deri atje.",
+        reply_markup=kb)
+
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
@@ -4791,6 +4863,11 @@ def build_app():
     app.add_handler(CommandHandler("metro", cmd_metro))  # RADAR P2
     app.add_handler(CommandHandler("udhetimi", cmd_udhetimi))  # RADAR P2
     app.add_handler(CommandHandler("mengjesi", cmd_mengjesi))  # RADAR P2
+    app.add_handler(CommandHandler("statistika", cmd_statistika))  # RADAR P2
+    app.add_handler(CommandHandler("eksport", cmd_eksport))  # RADAR P2
+    app.add_handler(CommandHandler("harta3d", cmd_harta3d))  # RADAR P2
+    app.add_handler(CommandHandler("shtepi", cmd_shtepi))  # RADAR P2
+    app.add_handler(CommandHandler("ku", cmd_ku))  # RADAR P2
     app.add_handler(CallbackQueryHandler(_p2_callback, pattern=r"^p2:"))  # RADAR P2
     app.add_handler(MessageHandler(
         filters.Regex(r"^(🚌 Banka|🚌 Lake View|🗺 Harta live|🧠 Raporti javor|📍 Ku jam unë)$"),

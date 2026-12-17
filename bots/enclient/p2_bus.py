@@ -769,6 +769,14 @@ def alarm_check(now=None):
         except Exception:
             pass
     pool = [v for v in vehicles if _boarding_direction_ok(v, target_key)]
+    _moving = [v for v in vehicles
+               if isinstance(v.get("speed"), (int, float)) and v["speed"] >= 2]
+    if vehicles and not _moving and not slot.get("disruption_told"):
+        slot["disruption_told"] = True
+        messages.append((
+            "⚠️ <b>RADAR P2:</b> asnjë autobus nuk po lëviz tani në linjë — "
+            "linja duket e ndalur. Kontrollo para se të nisesh.",
+            "Kujdes. Linja P2 duket e ndalur tani.", target_key))
     approaching = sorted(
         [v for v in pool if _approaching(v, target_progress)],
         key=lambda v: _eta_minutes(v, target_progress))
@@ -1614,3 +1622,115 @@ def monthly_register():
     return (f"📒 Regjistri: {len(rows)} udhëtime, pritje gjithsej "
             f"~{sum(waits):.0f} min, mesatarja ~{sum(waits)/len(waits):.0f} min, "
             f"më e shpejta ~{min(waits):.0f} min")
+
+
+def arrival_prediction(target_key):
+    """2) Parashikimi i mberritjes ne destinacion nga shpejtesite e mesuara."""
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    target = TARGETS[target_key]
+    target_progress, _z, _v, _t = _segment_progress(target["lat"], target["lng"])
+    pool = [v for v in vehicles if _boarding_direction_ok(v, target_key)
+            and _approaching(v, target_progress)]
+    if not pool:
+        return ""
+    pool.sort(key=lambda v: _eta_minutes(v, target_progress))
+    eta = _eta_minutes(pool[0], target_progress)
+    dest_key = "lakeview" if target_key == "banka" else "banka"
+    dest = TARGETS[dest_key]
+    dest_progress, _z2, _v2, _t2 = _segment_progress(dest["lat"], dest["lng"])
+    ride_km = abs(dest_progress - target_progress)
+    speeds = [v["speed"] for v in vehicles
+              if isinstance(v.get("speed"), (int, float)) and v["speed"] >= 2]
+    avg = sum(speeds) / len(speeds) if speeds else 15
+    ride_min = ride_km / max(8.0, avg) * 60
+    now = _dt.datetime.now(_TZ)
+    arrive = now + _dt.timedelta(minutes=eta + ride_min)
+    return (f"🏁 Mbërrin {dest['label']} rreth {arrive:%H:%M} "
+            f"(pritje ~{eta:.0f} min + udhëtim ~{ride_min:.0f} min, vlerësim)")
+
+
+def line_stats():
+    """5) Statistikat e linjes sot nga vezhgimet."""
+    vehicles = [enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    moving = [v for v in vehicles if isinstance(v.get("speed"), (int, float)) and v["speed"] >= 2]
+    lines = ["📊 <b>RADAR P2 — statistikat e linjës</b>",
+             f"🚌 Autobusë aktivë tani: {len(vehicles)} ({len(moving)} në lëvizje)"]
+    if moving:
+        avg = sum(v["speed"] for v in moving) / len(moving)
+        lines.append(f"⚡ Shpejtësia mesatare: ~{avg:.0f} km/h")
+        slowest = min(moving, key=lambda v: v["speed"])
+        lines.append(f"🐌 Zona më e ngadaltë tani: {slowest['zone']} "
+                     f"({slowest['name']}, {slowest['speed']:.0f} km/h)")
+    head = headway_summary()
+    if head:
+        lines.append(head)
+    acc = accuracy_summary()
+    if acc:
+        lines.append(acc)
+    return "\n".join(lines)
+
+
+def export_register_csv():
+    """7) Eksporti i regjistrit te udhetimeve si CSV."""
+    path = _accuracy_path()
+    out = _obs_path().with_name("p2-udhetimet.csv")
+    rows = ["data,autobusi,pika,parashikimi_min,realja_min,gabimi_min"]
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            rows.append(",".join(str(r.get(k, "")) for k in
+                                 ("ts", "bus", "target", "predicted_min",
+                                  "actual_min", "error_min")))
+    out.write_text("\n".join(rows), encoding="utf-8")
+    return out
+
+
+def render_3d_png(vehicles=None):
+    """4) Harta 3D e korridorit: pamje e pjerrët premium."""
+    from PIL import Image, ImageDraw, ImageFont
+    vehicles = vehicles if vehicles is not None else [
+        enrich(v) for v in fetch_vehicles() if v.get("valid") and _is_fresh(v)]
+    W, H = 1080, 1200
+    img = Image.new("RGB", (W, H), (8, 8, 12))
+    d = ImageDraw.Draw(img)
+    gold, white, dim = (212, 175, 55), (240, 240, 235), (150, 150, 145)
+    try:
+        title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 50)
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 30)
+        small = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 26)
+    except Exception:
+        title = font = small = None
+    d.text((50, 40), "◆ RADAR P2 — 3D", fill=gold, font=title)
+    # korridori i pjerrët: jug poshtë-gjerë, veri lart-ngushtë
+    pts = []
+    n = len(CORRIDOR)
+    for i, (_name, _la, _ln) in enumerate(CORRIDOR):
+        f = i / max(1, n - 1)
+        x = W / 2 + (f - 0.5) * 160
+        y = H - 140 - f * (H - 320)
+        width = 190 * (1 - f * 0.72)
+        pts.append((x, y, width))
+    for (x, y, w), (x2, y2, w2) in zip(pts, pts[1:]):
+        d.polygon([(x - w, y), (x + w, y), (x2 + w2, y2), (x2 - w2, y2)],
+                  fill=(24, 22, 16), outline=gold)
+    for (name, _la, _ln), (x, y, w) in zip(ZONES, [pts[min(len(pts)-1, round(i*(n-1)/max(1,len(ZONES)-1)))] for i in range(len(ZONES))]):
+        d.ellipse([x - 10, y - 10, x + 10, y + 10], fill=gold)
+        d.text((x + w + 18, y - 15), name, fill=white, font=small)
+    zone_idx = {name: i for i, (name, _a, _b) in enumerate(ZONES)}
+    for v in vehicles:
+        i = zone_idx.get(v.get("zone"))
+        if i is None:
+            continue
+        x, y, w = pts[min(len(pts) - 1, round(i * (n - 1) / max(1, len(ZONES) - 1)))]
+        color = (80, 220, 120) if v.get("northbound") else (240, 160, 60)
+        bx = x - w * 0.45 if v.get("northbound") else x + w * 0.45
+        d.ellipse([bx - 24, y - 24, bx + 24, y + 24], fill=color)
+        d.text((bx, y), "↑" if v.get("northbound") else "↓",
+               fill=(8, 8, 12), font=font, anchor="mm")
+    d.text((50, H - 60), "Krijuar nga Erion Nezha", fill=dim, font=small)
+    out = _obs_path().with_name("p2-3d.png")
+    img.save(out)
+    return out
