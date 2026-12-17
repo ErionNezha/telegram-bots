@@ -504,7 +504,9 @@ def report(target_key):
                    and _boarding_direction_ok(v, target_key)]
     approaching.sort(key=lambda v: _eta_minutes(v, target_progress))
 
-    lines = [f"🚌 <b>RADAR P2 — {target['label']}</b>",
+    _conf = confidence_pct()
+    lines = [f"🚌 <b>RADAR P2 — {target['label']}</b>"
+             + (f" · besimi {_conf}%" if _conf else ""),
              f"📍 <b>Ti je këtu:</b> {target['label']}"]
 
     if approaching:
@@ -759,6 +761,13 @@ def alarm_check(now=None):
         state = {"day": today, "weekly_sent": state.get("weekly_sent")}
     slot = state.setdefault(target_key, {"alerted": [], "missed": [], "seen_eta": {}})
     messages = []
+    if target_key == "banka" and 7 * 60 + 38 <= minutes <= 7 * 60 + 45 \
+            and not slot.get("morning_card_sent"):
+        slot["morning_card_sent"] = True
+        try:
+            messages.append((morning_card(), "Karta e mëngjesit e RADAR P2.", target_key))
+        except Exception:
+            pass
     pool = [v for v in vehicles if _boarding_direction_ok(v, target_key)]
     approaching = sorted(
         [v for v in pool if _approaching(v, target_progress)],
@@ -805,7 +814,9 @@ def alarm_check(now=None):
                 f"vlerësim {_eta_range(v, target_progress)} larg; {_sentence(v)}. "
                 f"Dil drejt stacionit.{nxt}"
                 + (("\n" + traffic_note(vehicles, target_key))
-                   if traffic_note(vehicles, target_key) else ""),
+                   if traffic_note(vehicles, target_key) else "")
+                + ("\n⚡ Sot vjen më herët se zakonisht — dil menjëherë."
+                   if target_key == "lakeview" and eta <= 4 else ""),
                 ("Autobusi po vjen. Dil tani." if eta <= 2 else
                  f"Autobusi është rreth {eta:.0f} minuta larg {target['label']}. Dil tani."),
                 target_key))
@@ -1521,4 +1532,85 @@ def trip_card():
              f"📍 I fundit: {last.get('bus','')} te {last.get('target','')} "
              f"(parashikim ~{last.get('predicted_min',0):.0f} min, "
              f"real ~{last.get('actual_min',0):.0f} min)"]
+    reg = monthly_register()
+    if reg:
+        lines.append(reg)
+    favs = favorite_buses()
+    if favs:
+        lines.append("★ Autobusët e tu: " + ", ".join(sorted(favs)))
     return "\n".join(lines)
+
+
+def confidence_pct():
+    """3) Besimi i parashikimit nga saktësia e matur reale."""
+    path = _accuracy_path()
+    if not path.exists():
+        return None
+    errors = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(line)
+            if isinstance(r.get("error_min"), (int, float)):
+                errors.append(abs(r["error_min"]))
+        except Exception:
+            continue
+    if len(errors) < 3:
+        return None
+    avg = sum(errors) / len(errors)
+    return max(50, min(97, round(100 - avg * 8)))
+
+
+def favorite_buses():
+    """4) Targat qe hipet shpesh, nga udhetimet e matura."""
+    path = _accuracy_path()
+    if not path.exists():
+        return set()
+    counts = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            r = json.loads(line)
+            if r.get("bus"):
+                counts[r["bus"]] = counts.get(r["bus"], 0) + 1
+        except Exception:
+            continue
+    return {b for b, c in counts.items() if c >= 3}
+
+
+def morning_card():
+    """2) Karta e mengjesit: moti, trafiku, autobusi i pare."""
+    lines = ["🌅 <b>RADAR P2 — karta e mëngjesit</b>"]
+    try:
+        w = weather_text()
+        if w:
+            lines.append(w)
+    except Exception:
+        pass
+    try:
+        lines.append(report("banka").split("\n\n")[0])
+    except Exception:
+        lines.append("🚌 Pozicionet live nuk u lexuan tani.")
+    conf = confidence_pct()
+    if conf:
+        lines.append(f"🎯 Besimi i parashikimit: {conf}% (nga saktësia e matur)")
+    return "\n".join(lines)
+
+
+def monthly_register():
+    """5) Regjistri mujor i udhetimeve te matura."""
+    path = _accuracy_path()
+    if not path.exists():
+        return ""
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    if not rows:
+        return ""
+    waits = [r["actual_min"] for r in rows if isinstance(r.get("actual_min"), (int, float))]
+    if not waits:
+        return ""
+    return (f"📒 Regjistri: {len(rows)} udhëtime, pritje gjithsej "
+            f"~{sum(waits):.0f} min, mesatarja ~{sum(waits)/len(waits):.0f} min, "
+            f"më e shpejta ~{min(waits):.0f} min")

@@ -4324,6 +4324,59 @@ async def adm_extend(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------------------------------------------------------------- ndërtimi
 # ---------------------------------------------------------------- RADAR P2
+
+def _p2_keyboard():
+    """7) Butonat inline premium + 1) mini-app-i brenda Telegramit."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🚌 Banka", callback_data="p2:banka"),
+         InlineKeyboardButton("🌊 Lake View", callback_data="p2:lakeview")],
+        [InlineKeyboardButton("🚇 Metro", callback_data="p2:metro"),
+         InlineKeyboardButton("🎫 Udhëtimi", callback_data="p2:udhetimi")],
+        [InlineKeyboardButton("◆ RADAR P2 Premium",
+                              web_app=WebAppInfo(url="https://radar-p2-live.netlify.app"))],
+    ])
+
+
+async def _p2_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user):
+        await query.answer()
+        return
+    await query.answer()
+    action = (query.data or "").split(":", 1)[-1]
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        if action in ("banka", "lakeview"):
+            text = await _asyncio.to_thread(p2_bus.report, action)
+            await query.message.reply_text(text, parse_mode="HTML",
+                                           reply_markup=_p2_keyboard())
+        elif action == "metro":
+            path = await _asyncio.to_thread(p2_bus.render_metro_png)
+            with open(path, "rb") as fh:
+                await query.message.reply_photo(fh, caption="◆ RADAR P2 — linja si metro",
+                                                reply_markup=_p2_keyboard())
+        elif action == "udhetimi":
+            await query.message.reply_text(p2_bus.trip_card(), parse_mode="HTML",
+                                           reply_markup=_p2_keyboard())
+    except Exception:
+        log.exception("RADAR P2 callback failed")
+        await query.message.reply_text("🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak.")
+
+
+async def cmd_mengjesi(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Komanda /mengjesi — karta e mengjesit."""
+    if not is_admin(update.effective_user):
+        return
+    import asyncio as _asyncio
+    import p2_bus
+    try:
+        text = await _asyncio.to_thread(p2_bus.morning_card)
+    except Exception:
+        log.exception("RADAR P2 /mengjesi failed")
+        text = "🌅 RADAR P2: karta e mëngjesit dështoi tani, provo sërish pas pak."
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=_p2_keyboard())
+
 async def _p2_report(update, target_key):
     """Komandat /banka dhe /lakeview — vetem admini (pronari)."""
     if not is_admin(update.effective_user):
@@ -4338,7 +4391,7 @@ async def _p2_report(update, target_key):
         log.exception("RADAR P2 report failed")
         text = "🚌 RADAR P2: leximi live dështoi tani, provo sërish pas pak."
     # Teksti (minutat) i pari — harta me tiles nuk e vonon përgjigjen.
-    await update.message.reply_text(text, parse_mode="HTML")
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=_p2_keyboard())
     try:
         png = await _asyncio.to_thread(p2_bus.render_map_png, target_key)
         await update.message.reply_photo(photo=io.BytesIO(png))
@@ -4737,6 +4790,8 @@ def build_app():
     app.add_handler(CommandHandler("linjat", cmd_linjat))  # RADAR P2
     app.add_handler(CommandHandler("metro", cmd_metro))  # RADAR P2
     app.add_handler(CommandHandler("udhetimi", cmd_udhetimi))  # RADAR P2
+    app.add_handler(CommandHandler("mengjesi", cmd_mengjesi))  # RADAR P2
+    app.add_handler(CallbackQueryHandler(_p2_callback, pattern=r"^p2:"))  # RADAR P2
     app.add_handler(MessageHandler(
         filters.Regex(r"^(🚌 Banka|🚌 Lake View|🗺 Harta live|🧠 Raporti javor|📍 Ku jam unë)$"),
         p2_button))  # RADAR P2 butonat
