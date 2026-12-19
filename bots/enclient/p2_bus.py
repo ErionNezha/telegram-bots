@@ -26,6 +26,10 @@ TARGETS = {
     "lakeview": {"label": "Lake View", "lat": 41.31360, "lng": 19.81500},
 }
 
+# Festa pa alarme automatike (urdhri i pronarit, 2026-12-19): Krishtlindjet
+# dhe Viti i Ri bien te premte; alarmet rifillojne vete diten tjeter te punes.
+HOLIDAY_DATES = {"2026-12-25", "2027-01-01"}
+
 
 class NotConfigured(Exception):
     pass
@@ -740,7 +744,7 @@ def alarm_check(now=None):
     mëngjes 07:20–08:30 te Banka (vetëm drejt jugut — ana perëndimore),
     mbrëmje 17:00–18:30 te Lake View (vetëm drejt qendrës)."""
     now = now or _dt.datetime.now(_TZ)
-    if now.weekday() >= 5:
+    if now.weekday() >= 5 or now.date().isoformat() in HOLIDAY_DATES:
         return []
     minutes = now.hour * 60 + now.minute
     if 7 * 60 + 20 <= minutes <= 8 * 60 + 30:
@@ -872,6 +876,8 @@ def alarm_check(now=None):
 def weekly_report_due(now=None):
     """E premte 18:00: raporti javor automatik, një herë në javë."""
     now = now or _dt.datetime.now(_TZ)
+    if now.date().isoformat() in HOLIDAY_DATES:
+        return None
     if now.weekday() != 4 or not (18 * 60 <= now.hour * 60 + now.minute <= 18 * 60 + 30):
         return None
     state = _load_state()
