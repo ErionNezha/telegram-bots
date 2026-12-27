@@ -19,4 +19,11 @@ services:
       - key: WEBHOOK_SECRET
         sync: false
       - key: ADMIN_ID
-        value: "1318275745"
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      # Guard dyfishimi: pa ALLOW_RENDER_BOTS=1 botët NUK nisen në
+      # Render (primari është Botkeep). Vendose vetëm për migrim të
+      # qëllimshëm, pasi të ndalet Botkeep-i.
+      - key: ALLOW_RENDER_BOTS
+        value: "0"

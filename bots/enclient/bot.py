@@ -90,8 +90,25 @@ from datetime import datetime, timedelta, timezone
 try:
     from zoneinfo import ZoneInfo
     TIRANA = ZoneInfo("Europe/Tirane")
-except Exception:  # pa tzdata — përafërsi fikse (si te supervisor-i)
-    TIRANA = timezone(timedelta(hours=2))
+except Exception:  # pa tzdata — rregulli EU DST (jo +2 fiks: dimrit +1)
+    class _TiranaFallback(timezone):
+        def utcoffset(self, dt):
+            if dt is None:
+                return timedelta(hours=1)
+            utc = dt.replace(tzinfo=timezone.utc) - timedelta(hours=1)
+            def _last_sunday(year, month):
+                d = datetime(year, month, 28, 1, tzinfo=timezone.utc)
+                while d.month == month:
+                    d += timedelta(days=1)
+                d -= timedelta(days=1)
+                return d - timedelta(days=(d.weekday() + 1) % 7)
+            dst = _last_sunday(utc.year, 3) <= utc < _last_sunday(utc.year, 10)
+            return timedelta(hours=2 if dst else 1)
+        def dst(self, dt):
+            return self.utcoffset(dt) - timedelta(hours=1)
+        def tzname(self, dt):
+            return "CEST" if self.utcoffset(dt) == timedelta(hours=2) else "CET"
+    TIRANA = _TiranaFallback(timedelta(hours=1))
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
@@ -141,10 +158,24 @@ for _var in ("no_proxy", "NO_PROXY"):
     if "[" in _val:
         os.environ[_var] = ",".join(p for p in _val.split(",") if "[" not in p)
 _CA = os.environ.get("SSL_CERT_FILE", "")
-_HTTPX_KWARGS = {"verify": _CA} if _CA and os.path.isfile(_CA) else {}
+# 2026-12-24: Botkeep egress drejt api.telegram.org varej në nisje
+# (getMe TimedOut për të tre botët, ndërsa token-at/webhook-ët ishin OK
+# nga jashtë). Transport-i detyron IPv4 (local_address 0.0.0.0) — rruga
+# IPv6 e host-it të përbashkët është kandidati kryesor i varjes — dhe
+# retries=2 për lidhjen. CA-ja e proxy-t (nëse ka) shkon te transport-i.
+try:
+    import httpx as _httpx
+    _HTTPX_KWARGS = {"transport": _httpx.AsyncHTTPTransport(
+        verify=_CA if _CA and os.path.isfile(_CA) else True,
+        local_address="0.0.0.0", retries=2)}
+except Exception:
+    _HTTPX_KWARGS = {"verify": _CA} if _CA and os.path.isfile(_CA) else {}
 
 TOKEN = os.environ.get("CLIENT_BOT_TOKEN", "")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "1318275745") or 1318275745)
+try:
+    ADMIN_ID = int(os.environ.get("ADMIN_ID", "1318275745") or 1318275745)
+except ValueError:
+    ADMIN_ID = 1318275745  # env i gabuar nuk e rrëzon nisjen
 DATA_PATH = os.environ.get("ENCLIENT_DATA", os.path.join(BASE, "data.json"))
 store = Store(DATA_PATH)
 
@@ -223,7 +254,7 @@ WORKS = {
         ("🎬 FilmaHD — katalog filmash e serialesh", "https://filma12hd.vercel.app"),
         ("🛍 KlikoBli — dyqani online", "https://klikobli.vercel.app/"),
         ("✨ VELTRIX — prezantim vizual kreativ", "https://veltrix-visuals.netlify.app"),
-        ("🌐 Portfolio e plotë e Erion Nezhës", "https://erionxx1.netlify.app"),
+        ("🌐 Portfolio e plotë e Erion Nezhës", "https://erionnezha.netlify.app"),
         ("🎴 Kartvizita dixhitale", "https://erionnezha.github.io/erionxx-business-card/"),
     ],
     "ai": [
@@ -571,7 +602,7 @@ WORKS_EN = {
         ("🎬 FilmaHD — movie and series catalogue", "https://filma12hd.vercel.app"),
         ("🛍 KlikoBli — the online store", "https://klikobli.vercel.app/"),
         ("✨ VELTRIX — creative visual showcase", "https://veltrix-visuals.netlify.app"),
-        ("🌐 Erion Nezha's full portfolio", "https://erionxx1.netlify.app"),
+        ("🌐 Erion Nezha's full portfolio", "https://erionnezha.netlify.app"),
         ("🎴 Digital business card", "https://erionnezha.github.io/erionxx-business-card/"),
     ],
     "ai": [
@@ -1000,7 +1031,7 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = _esc((user.first_name or "klient").strip())
     msg = update.effective_message
     await msg.reply_text(
-        t(lang, "welcome", name=name, status=store.get_status()),
+        t(lang, "welcome", name=name, status=_esc(store.get_status())),
         parse_mode="HTML", reply_markup=client_kb(lang))
     if not is_admin(user):
         # paketa 3 (F2): butoni i Mini Web App-it — vetëm te faqja
@@ -1046,7 +1077,9 @@ async def show_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "aksesi, projektet, rezervimet, marrëveshja, vlerësimet, "
             "shënimet e tua private\n"
             "/shenim_klienti &lt;user_id&gt; &lt;teksti&gt; — shënim "
-            "privat te dosja e klientit (paketa 4)",
+            "privat te dosja e klientit (paketa 4)\n"
+            "🚌 RADAR P2: /p2menu /banka /lakeview /harta /live /p2raport "
+            "/mengjesi /statistika /eksport /ku",
             parse_mode="HTML")
 
 
@@ -1719,7 +1752,10 @@ async def show_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lang = ulang(update.effective_user)
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton(t(lang, "card_img_btn"), callback_data="cli:cardimg")],
-        [InlineKeyboardButton("🎴 Kartvizita dixhitale", url="https://erionnezha.github.io/erionxx-business-card/")],
+        [InlineKeyboardButton(
+            "🎴 Digital business card" if lang == "en"
+            else "🎴 Kartvizita dixhitale",
+            url="https://erionnezha.github.io/erionxx-business-card/")],
         [InlineKeyboardButton("🌐 Portfolio", url="https://erionnezha.netlify.app")],
         [InlineKeyboardButton("💼 LinkedIn", url="https://www.linkedin.com/in/erion-nezha")],
         [InlineKeyboardButton("📸 Instagram", url="https://www.instagram.com/erjonixx/")],
@@ -1973,7 +2009,7 @@ def build_proposal_pdf(brief: dict, client_name: str, lang: str = "sq") -> bytes
     # footer-i (pozicion fiks, poshtë)
     y[0] = 74.0
     ops.append(b"0.85 0.65 0.13 RG 1.5 w 40 88 m 555 88 l S")
-    line("MR ERJONIXX", 11, b"F2", gold, dy=15)
+    line("MR.ERIONXX", 11, b"F2", gold, dy=15)
     for ln in _pdf_wrap(L["note"], 100):
         line(ln, 8.5, b"F1", white, dy=11)
     stream = b"\n".join(ops)
@@ -2084,7 +2120,7 @@ def build_agreement_pdf(agr: dict, client_name: str, decided_local: str,
     # footer-i (pozicion fiks, poshtë)
     y[0] = 74.0
     ops.append(b"0.85 0.65 0.13 RG 1.5 w 40 88 m 555 88 l S")
-    line("MR ERJONIXX", 11, b"F2", gold, dy=15)
+    line("MR.ERIONXX", 11, b"F2", gold, dy=15)
     stream = b"\n".join(ops)
 
     def obj(n, body):
@@ -3189,6 +3225,7 @@ def plan_reminders(at: datetime = None):
                 name=_esc(client.get("name")), username=_esc(client.get("username")) or "—",
                 client_id=b["client_id"], service=svc, slot=slot_label)})
         store.set_booking_reminded(bid, True)
+        actions[-2]["rollback"] = ("booking_reminded", bid)
     # (b) kujtesa e skadimit të aksesit (brenda 3 ditëve)
     reminded_names = []
     for uid_s, rec in store.list_clients().items():
@@ -3205,6 +3242,7 @@ def plan_reminders(at: datetime = None):
             "text": t(store.get_lang(uid), "expiry_client",
                       date=fmt_date(rec["expires_at"]))})
         store.mark_expiry_reminded(uid)
+        actions[-1]["rollback"] = ("expiry_reminded", uid)
         reminded_names.append(
             f"{_esc(rec.get('name'))} (@{_esc(rec.get('username')) or '—'}, id {uid})")
     if reminded_names:
@@ -3280,8 +3318,10 @@ def plan_digest(at: datetime = None):
     if not counters:
         counters = store.weekly_counters(cur)
         week_label = cur
+    prev_flag = store.get_last_digest_week()
     store.set_last_digest_week(cur)
     return [{"kind": "digest", "chat_id": ADMIN_ID,
+             "rollback": ("digest_week", prev_flag or ""),
              "text": build_digest_text(week_label, counters, at)}]
 
 
@@ -3487,12 +3527,17 @@ async def _link_watchdog_run(app):
                                        parse_mode="HTML")
         except Exception as e:
             log.warning("roja e linkeve: dërgimi dështoi: %s", e)
+            try:  # riprovohet ciklin tjetër, jo pas një jave
+                store.set_setting("last_link_check", "")
+            except Exception:
+                pass
 
 
 async def _reminder_loop(app):
     """Detyra në sfond: çdo ~30 min dërgon kujtesat e planifikuara.
     Gabimet kapen gjithmonë — loop-i s'rrëzon kurrë aplikacionin."""
     while True:
+        app = _POST_INIT_HOLDER.get("app") or app
         try:
             # çdo planifikues izolohet në try-në e vet (auditi 360°,
             # D10): dështimi i njërit s'i bllokon të tjerët atë cikël
@@ -3511,13 +3556,23 @@ async def _reminder_loop(app):
                 except Exception as e:
                     log.warning("kujtesa (%s) s'u dërgua: %s",
                                 act.get("kind"), e)
-                    if act.get("kind") == "pending_digest":
-                        # flamuri u vendos para dërgimit: ktheje mbrapsht
-                        # që kujtesa të riprovohet ciklin tjetër
-                        try:
+                    # Flamujt vendosen para dërgimit: nëse dërgimi
+                    # dështon (egress), kthehen mbrapsht që kujtesa të
+                    # riprovohet ciklin tjetër, jo të humbasë përgjithmonë.
+                    try:
+                        if act.get("kind") == "pending_digest":
                             store.set_setting("last_pending_digest", "")
-                        except Exception:
-                            pass
+                        rb = act.get("rollback")
+                        if rb:
+                            kind_rb, val_rb = rb
+                            if kind_rb == "booking_reminded":
+                                store.set_booking_reminded(val_rb, False)
+                            elif kind_rb == "expiry_reminded":
+                                store.clear_expiry_reminded(val_rb)
+                            elif kind_rb == "digest_week":
+                                store.set_last_digest_week(val_rb)
+                    except Exception:
+                        pass
             # paketa 4: roja javore e linkeve — detyrë më vete
             asyncio.create_task(_link_watchdog_run(app))
         except Exception as e:
@@ -3525,24 +3580,25 @@ async def _reminder_loop(app):
         await asyncio.sleep(1800)
 
 
-_POST_INIT_STARTED = False
+# Holder i përbashkët: loop-et e sfondit përdorin GJITHMONË app-in më të
+# fundit (supervisor-i mund ta rindërtojë botin pas një dështimi; loop-et
+# nuk dyfishohen dhe nuk mbeten me bot-in e një app-i të mbyllur).
+_POST_INIT_HOLDER = {"app": None, "tasks": []}
 
 
 async def post_init(app):
-    """Regjistrohet në build_app: nis detyrën e kujtesave në sfond.
-    Guard GLOBAL (jo për app): nëse supervisor-i e rindërton botin pas
-    një dështimi nisjeje, loop-i i alarmit P2 nuk dyfishohet."""
-    global _POST_INIT_STARTED
-    if _POST_INIT_STARTED or app.bot_data.get("_post_init_done"):
+    """Nis detyrat e sfondit (kujtesat + alarmi P2) një herë të vetme;
+    thirrjet e mëvonshme vetëm përditësojnë app-in që përdorin loop-et.
+    Supervisor-i e thërret pas start-it; polling-u lokal nëpërmjet PTB."""
+    _POST_INIT_HOLDER["app"] = app
+    alive = [t for t in _POST_INIT_HOLDER["tasks"] if not t.done()]
+    if alive:
+        _POST_INIT_HOLDER["tasks"] = alive
         return
-    _POST_INIT_STARTED = True
-    app.bot_data["_post_init_done"] = True
-    task = asyncio.create_task(_reminder_loop(app))
-    asyncio.create_task(_p2_alarm_loop(app))  # RADAR P2 alarmi i mbrëmjes
-    try:
-        app.bot_data["reminder_task"] = task
-    except Exception:
-        pass
+    _POST_INIT_HOLDER["tasks"] = [
+        asyncio.create_task(_reminder_loop(app)),
+        asyncio.create_task(_p2_alarm_loop(app)),
+    ]
     log.info("Kujtesat automatike u aktivizuan (konsulta + skadime).")
 
 
@@ -3559,7 +3615,7 @@ async def adm_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Përdorimi: /njoftim <teksti i njoftimit>\n"
             "Njoftimi u shkon të gjithë klientëve me akses aktiv.")
         return
-    body = f"📣 <b>Njoftim nga Erioni</b>\n\n{text}"
+    body = f"📣 <b>Njoftim nga Erioni</b>\n\n{_esc(_trunc(text, 3500))}"
     delivered = failed = 0
     for uid_s in list(store.list_clients()):
         uid = int(uid_s)
@@ -3619,7 +3675,8 @@ async def _deliver_to_client(context, target: int, msg) -> bool:
     marrë file-in/zërin siç u dërgua."""
     if getattr(msg, "text", None):
         await context.bot.send_message(
-            target, t(store.get_lang(target), "admin_says", text=msg.text),
+            target, t(store.get_lang(target), "admin_says",
+                      text=_esc(msg.text)),
             parse_mode="HTML")
         return True
     if media_kind(msg):
@@ -3708,7 +3765,7 @@ async def media_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await msg.reply_text(
                     "🎙 <b>U ruajt!</b> Mesazhi zanor i mirëseardhjes u "
                     "vendos — klientët e rinj do ta marrin pas "
-                    "aktivizimit.\n/heq me /hiq_mireseardhjen.",
+                    "aktivizimit.\nHiqe me /hiq_mireseardhjen.",
                     parse_mode="HTML")
                 return
             await msg.reply_text(
@@ -4359,8 +4416,7 @@ async def _p2_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.reply_photo(fh, caption="◆ RADAR P2 — linja si metro",
                                                 reply_markup=_p2_keyboard())
         elif action == "emora":
-            import datetime as _dt
-            hour = _dt.datetime.now().hour
+            hour = datetime.now(TIRANA).hour  # jo ora e serverit (UTC)
             target = "banka" if hour < 12 else "lakeview"
             p2_bus.record_accuracy(target, "manual", 0, 0)
             await query.message.reply_text(
@@ -4476,14 +4532,22 @@ async def _p2_alarm_loop(app):
     # Vetë-test në nisje: provon leximin live ATD menjëherë pas deploy-it
     # (log-u tregon numrin real të autobusëve; pa mesazh te admini).
     try:
-        _vehicles = await asyncio.to_thread(p2_bus.fetch_vehicles)
+        _vehicles = await asyncio.to_thread(p2_bus.fetch_vehicles) or []
         log.info("RADAR P2 vetë-test: %d autobusë të lexuar, %d valid",
                  len(_vehicles),
-                 len([v for v in _vehicles if v.get("valid")]))
+                 len([v for v in _vehicles
+                      if isinstance(v, dict) and v.get("valid")]))
+    except p2_bus.NotConfigured:
+        # Gjendje e njohur (ATD mungon në panel): një rresht i ndershëm,
+        # jo traceback/ERROR në çdo nisje.
+        log.info("RADAR P2 vetë-test: ATD nuk është konfiguruar — "
+                 "Pa sinjal (në pritje të kredencialeve në panel).")
     except Exception:
         log.exception("RADAR P2 vetë-test dështoi")
     import time as _time
+    _atd_warned = False
     while True:
+        app = _POST_INIT_HOLDER.get("app") or app
         _t0 = _time.monotonic()
         try:
             messages = await asyncio.to_thread(p2_bus.alarm_check)
@@ -4524,8 +4588,21 @@ async def _p2_alarm_loop(app):
                 await asyncio.to_thread(p2_bus.discard_pending_state)
             weekly = await asyncio.to_thread(p2_bus.weekly_report_due)
             if weekly:
-                await app.bot.send_message(ADMIN_ID, weekly, parse_mode="HTML")
-                await asyncio.to_thread(p2_bus.mark_weekly_sent)
+                try:
+                    await app.bot.send_message(ADMIN_ID, weekly,
+                                               parse_mode="HTML")
+                    await asyncio.to_thread(p2_bus.mark_weekly_sent)
+                except Exception:
+                    # riprovohet minutën tjetër brenda dritares; pa
+                    # traceback çdo minutë
+                    log.warning("RADAR P2 raporti javor s'u dërgua ende")
+        except p2_bus.NotConfigured:
+            # Gjendje e njohur (ATD_USERNAME/PASSWORD mungojnë): një
+            # rresht log, jo traceback çdo minutë në dritaret e alarmit.
+            if not _atd_warned:
+                _atd_warned = True
+                log.info("RADAR P2: ATD nuk është konfiguruar — alarmet "
+                         "janë në pritje (Pa sinjal).")
         except Exception:
             log.exception("RADAR P2 alarm loop failed")
         # Kadencë ~60s gjithsej (jo 60s + koha e punës).
@@ -4833,8 +4910,8 @@ async def cmd_ku(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon CLIENT_BOT_TOKEN — vendose në .env / variabël ambienti.")
-    req = HTTPXRequest(connect_timeout=25.0, read_timeout=40.0,
-                       write_timeout=40.0, pool_timeout=10.0,
+    req = HTTPXRequest(connect_timeout=10.0, read_timeout=25.0,
+                       write_timeout=25.0, pool_timeout=5.0,
                        httpx_kwargs=_HTTPX_KWARGS)
     app = Application.builder().token(TOKEN).request(req).build()
 
@@ -4929,15 +5006,12 @@ def build_app():
         filters.ALL & ~filters.COMMAND & ~filters.TEXT, media_dispatch))
     # detyra në sfond: kujtesat e konsultave + skadimet e aksesit (F2/F3)
     app.post_init = post_init
-    # Supervisor-i në Render thërret initialize()+start() manualisht, ku
-    # PTB nuk e ekzekuton post_init (vetëm run_polling/run_webhook e bëjnë).
-    # Pa këtë, alarmi RADAR P2 dhe kujtesat nuk nisnin kurrë live.
-    try:
-        asyncio.get_running_loop().create_task(post_init(app))
-    except RuntimeError:
-        pass  # polling lokal: post_init thirret nga run_polling
+    # Supervisor-i (Botkeep) thërret post_init(app) vetë pas start-it të
+    # suksesshëm; polling-u lokal e thërret nëpërmjet PTB. Më parë
+    # build_app e niste menjëherë — loop-et dërgonin para se boti të
+    # ishte gati dhe dyfishoheshin në retry-t e nisjes.
 
-    log.info("EN Private Clients Bot u ndez (admin %s).", ADMIN_ID)
+    log.info("EN Private Clients Bot u ndez.")
     return app
 
 

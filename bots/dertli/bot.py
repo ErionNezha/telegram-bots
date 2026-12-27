@@ -50,7 +50,18 @@ for _var in ("no_proxy", "NO_PROXY"):
     if "[" in _val:
         os.environ[_var] = ",".join(p for p in _val.split(",") if "[" not in p)
 _CA = os.environ.get("SSL_CERT_FILE", "")
-_HTTPX_KWARGS = {"verify": _CA} if _CA and os.path.isfile(_CA) else {}
+# 2026-12-24: Botkeep egress drejt api.telegram.org varej në nisje
+# (getMe TimedOut për të tre botët, ndërsa token-at/webhook-ët ishin OK
+# nga jashtë). Transport-i detyron IPv4 (local_address 0.0.0.0) — rruga
+# IPv6 e host-it të përbashkët është kandidati kryesor i varjes — dhe
+# retries=2 për lidhjen. CA-ja e proxy-t (nëse ka) shkon te transport-i.
+try:
+    import httpx as _httpx
+    _HTTPX_KWARGS = {"transport": _httpx.AsyncHTTPTransport(
+        verify=_CA if _CA and os.path.isfile(_CA) else True,
+        local_address="0.0.0.0", retries=2)}
+except Exception:
+    _HTTPX_KWARGS = {"verify": _CA} if _CA and os.path.isfile(_CA) else {}
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data")
@@ -81,7 +92,8 @@ SYSTEM_PROMPT = (
 def _load(path, default):
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else default
     except Exception:
         return default
 
@@ -96,7 +108,10 @@ def _save(path, obj):
 def _prune_limits(limits, now):
     """Hiq përdoruesit pa dërgime në orën e fundit (file-i nuk rritet pafund)."""
     for u in list(limits):
-        rec = limits.get(u) or {}
+        rec = limits.get(u)
+        if not isinstance(rec, dict):
+            limits.pop(u, None)
+            continue
         times = [t for t in rec.get("times", []) if now - t < 3600]
         if times:
             limits[u] = {"last": rec.get("last", 0), "times": times}
@@ -171,10 +186,15 @@ def push_history(user_id: int, role: str, content: str):
 def push_exchange(user_id: int, pairs):
     """Një shkrim i vetëm për çiftin pyetje/përgjigje (jo dy)."""
     hist = _load(HIST_FILE, {})
-    h = hist.get(str(user_id), [])
+    h = hist.pop(str(user_id), [])  # pop+set: renditja = përdorimi i fundit
+    if not isinstance(h, list):
+        h = []
     for role, content in pairs:
         h.append({"role": role, "content": content[:MSG_MAX_LEN]})
     hist[str(user_id)] = h[-HISTORY_MAX:]
+    # Cap përdoruesish: history.json nuk rritet pafund (privatësi + disk)
+    while len(hist) > 1000:
+        hist.pop(next(iter(hist)))
     try:
         _save(HIST_FILE, hist)
     except Exception:
@@ -184,15 +204,24 @@ def push_exchange(user_id: int, pairs):
 def clear_history(user_id: int):
     hist = _load(HIST_FILE, {})
     hist.pop(str(user_id), None)
-    _save(HIST_FILE, hist)
+    try:
+        _save(HIST_FILE, hist)
+    except Exception:
+        log.warning("fshirja e historisë dështoi")
 
 
 async def ask_dertli(history: list) -> tuple:
     """Thërret funksionin Netlify. Kthen (reply | None, error_msg | None)."""
     payload = {"messages": history, "systemPrompt": SYSTEM_PROMPT}
     try:
-        async with httpx.AsyncClient(timeout=60.0,
-                                     verify=_HTTPX_KWARGS.get("verify", True)) as cli:
+        # Transport-i IPv4 përdoret edhe këtu (jo vetëm te Telegrami)
+        _kw = {}
+        if "transport" in _HTTPX_KWARGS:
+            _kw["transport"] = httpx.AsyncHTTPTransport(
+                local_address="0.0.0.0", retries=1)
+        elif "verify" in _HTTPX_KWARGS:
+            _kw["verify"] = _HTTPX_KWARGS["verify"]
+        async with httpx.AsyncClient(timeout=60.0, **_kw) as cli:
             r = await cli.post(CHAT_URL, json=payload)
     except Exception as e:
         log.warning("POST dështoi: %s", type(e).__name__)
@@ -221,7 +250,7 @@ FRIENDLY_ERRORS = {
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "👋 Përshëndetje! Unë jam <b>Dertli Bot</b> — asistenti yt virtual.\n\n"
         "Më shkruaj çfarë të duash dhe do të përgjigjem në shqip. 🇦🇱\n\n"
         "Komandat:\n"
@@ -232,7 +261,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "💡 <b>Si të më përdorësh</b>\n\n"
         "Thjesht më dërgo një mesazh — pyetje, kërkesë apo bisedë — "
         "dhe unë të përgjigjem.\n\n"
@@ -246,23 +275,33 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     clear_history(update.effective_user.id)
-    await update.message.reply_text("🧹 Historia u fshi — fillojmë nga e para! Çfarë të ndihmoj?")
+    await update.effective_message.reply_text("🧹 Historia u fshi — fillojmë nga e para! Çfarë të ndihmoj?")
+
+
+_WARNED = {}  # user_id -> koha e paralajmërimit të fundit (anti-spam)
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    if user is None or update.message is None:
+        return
     text = (update.message.text or "").strip()
     if not text:
         return
     if len(text) > MSG_MAX_LEN:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "✂️ Mesazhi yt është pak i gjatë — provo ta shkurtosh (max ~1500 karaktere)."
         )
         return
 
     ok, reason = check_limits(user.id)
     if not ok:
-        await update.message.reply_text(reason)
+        # Paralajmërimi i cooldown-it max 1 herë/10s për user: spam-i
+        # nuk kthehet në spam përgjigjesh (flood te Telegrami).
+        now = time.time()
+        if now - _WARNED.get(user.id, 0) >= 10:
+            _WARNED[user.id] = now
+            await update.effective_message.reply_text(reason)
         return
 
     history = get_history(user.id) + [{"role": "user", "content": text}]
@@ -284,23 +323,28 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _typing_task.cancel()
     if err:
         unrecord_send(user.id)
-        await update.message.reply_text(FRIENDLY_ERRORS[err])
+        await update.effective_message.reply_text(FRIENDLY_ERRORS[err])
         return
 
     push_exchange(user.id, [("user", text), ("assistant", reply)])
-    # Telegram-i pret max 4096 karaktere për mesazh — ndajmë nëse duhet
-    for i in range(0, len(reply), 4000):
-        await update.message.reply_text(reply[i:i + 4000])
+    # Telegram-i pret max 4096 karaktere — ndaj në kufi rreshti kur mundet
+    while len(reply) > 4000:
+        cut = reply.rfind("\n", 2000, 4000)
+        cut = cut if cut > 0 else 4000
+        await update.effective_message.reply_text(reply[:cut])
+        reply = reply[cut:].lstrip("\n")
+    if reply:
+        await update.effective_message.reply_text(reply)
 
 
 async def cmd_unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Komanda nuk njihet. Komandat: /ndihme · /pastro — "
         "ose thjesht më shkruaj një mesazh. 💬")
 
 
 async def on_non_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Për momentin kuptoj vetëm mesazhe me tekst. "
         "Shkruaj pyetjen tënde dhe të përgjigjem. 💬")
 
@@ -318,16 +362,21 @@ async def on_error(update, context):
 def build_app():
     if not TOKEN:
         raise SystemExit("Mungon DERTLI_TG_TOKEN — vendose si variabël ambienti.")
-    req = HTTPXRequest(connect_timeout=25.0, read_timeout=40.0,
-                       write_timeout=40.0, pool_timeout=10.0,
+    req = HTTPXRequest(connect_timeout=10.0, read_timeout=25.0,
+                       write_timeout=25.0, pool_timeout=5.0,
                        httpx_kwargs=_HTTPX_KWARGS)
     app = Application.builder().token(TOKEN).request(req).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("ndihme", cmd_help))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("pastro", cmd_clear))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
-    app.add_handler(MessageHandler(filters.COMMAND, cmd_unknown))
+    # Vetëm biseda private: në grupe boti nuk konsumon kuotën globale
+    # duke iu përgjigjur çdo mesazhi.
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        on_message))
+    app.add_handler(MessageHandler(
+        filters.COMMAND & filters.ChatType.PRIVATE, cmd_unknown))
     app.add_handler(MessageHandler(
         ~filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
         on_non_text))
@@ -338,7 +387,7 @@ def build_app():
 
 def main():
     # Përdorim i pavarur (zhvillim lokal): polling si më parë.
-    # Në Render përdoret serveri i vetëm webhook (supervisor.py).
+    # Në Botkeep përdoret serveri i vetëm webhook (supervisor.py).
     app = build_app()
     app.run_polling(bootstrap_retries=100, poll_interval=2.0)
 

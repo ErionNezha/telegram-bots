@@ -23,6 +23,7 @@ Sekretet merren VETËM nga variablat e ambientit:
 Kurrë mos shkruaj token-in në kod apo file.
 """
 import asyncio
+import html
 import json
 import logging
 import os
@@ -69,11 +70,12 @@ def book_of_the_day():
 
 
 def caption_for(idx: int, b: dict) -> str:
-    titulli = b.get("t", "Pa titull")
-    autori = b.get("a", "")
-    pershkrimi = (b.get("s", "") or "").strip()
-    if len(pershkrimi) > 600:
-        pershkrimi = pershkrimi[:600].rsplit(" ", 1)[0] + "…"
+    # Escape HTML: titujt/përshkrimet me & ose < e prishnin postimin
+    titulli = html.escape(str(b.get("t", "Pa titull")))
+    autori = html.escape(str(b.get("a", "") or ""))
+    pershkrimi = html.escape((b.get("s", "") or "").strip())
+    if len(pershkrimi) > 500:
+        pershkrimi = pershkrimi[:500].rsplit(" ", 1)[0] + "…"
     teksti = f"📚 <b>Libri i ditës</b>\n\n📖 <b>{titulli}</b>"
     if autori:
         teksti += f"\n✍️ {autori}"
@@ -97,16 +99,29 @@ async def main():
     ]])
     kopertina = book.get("v") or ""
 
-    req = HTTPXRequest(connect_timeout=25.0, read_timeout=40.0,
-                       write_timeout=40.0, pool_timeout=10.0)
+    # Transport IPv4 si te botët (egress-i i Botkeep varej në IPv6)
+    _kw = {}
+    try:
+        import httpx as _httpx
+        _kw = {"httpx_kwargs": {"transport": _httpx.AsyncHTTPTransport(
+            local_address="0.0.0.0", retries=2)}}
+    except Exception:
+        pass
+    req = HTTPXRequest(connect_timeout=10.0, read_timeout=25.0,
+                       write_timeout=25.0, pool_timeout=5.0, **_kw)
     from telegram import Bot
     bot = Bot(token=TOKEN, request=req)
     try:
+        posted = False
         if cover_ok(kopertina):
-            await bot.send_photo(chat_id=CHANNEL_ID, photo=kopertina,
-                                 caption=teksti, parse_mode="HTML",
-                                 reply_markup=kb)
-        else:
+            try:
+                await bot.send_photo(chat_id=CHANNEL_ID, photo=kopertina,
+                                     caption=teksti[:1024],
+                                     parse_mode="HTML", reply_markup=kb)
+                posted = True
+            except Exception:
+                log.warning("Kopertina dështoi — postohet vetëm teksti")
+        if not posted:
             await bot.send_message(chat_id=CHANNEL_ID, text=teksti,
                                    parse_mode="HTML", reply_markup=kb,
                                    disable_web_page_preview=True)

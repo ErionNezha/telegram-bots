@@ -454,11 +454,11 @@ def _fetch_once(view_id=VIEW_ID):
     result = payload.get("result") if isinstance(payload, dict) else None
     vehicles = extract_vehicles(payload)
     valid = [v for v in vehicles if v.get("valid")]
-    print(f"[RADAR P2] view={view_id} result_type={type(result).__name__} "
-          f"result_len={len(result) if isinstance(result, list) else '-'} "
-          f"extracted={len(vehicles)} valid={len(valid)} "
-          f"sample={[(v['name'], v.get('utc')) for v in vehicles[:5]]}",
-          flush=True)
+    if os.environ.get("P2_DEBUG") == "1":
+        # Vetëm me P2_DEBUG: ndryshe çdo lexim (alarm çdo minutë + harta
+        # publike) mbushte log-un me emra autobusësh.
+        print(f"[RADAR P2] view={view_id} extracted={len(vehicles)} "
+              f"valid={len(valid)}", flush=True)
     return vehicles
 
 
@@ -770,9 +770,9 @@ def alarm_check(now=None):
     messages = []
     if target_key == "banka" and 7 * 60 + 38 <= minutes <= 7 * 60 + 45 \
             and not slot.get("morning_card_sent"):
-        slot["morning_card_sent"] = True
         try:
             messages.append((morning_card(), "Karta e mëngjesit e RADAR P2.", target_key))
+            slot["morning_card_sent"] = True  # vetëm pas suksesit
         except Exception:
             pass
     pool = [v for v in vehicles if _boarding_direction_ok(v, target_key)]
@@ -831,8 +831,8 @@ def alarm_check(now=None):
                 f"Autobusi yt <b>{_esc(v['name'])}</b> është te {v['zone']}, "
                 f"vlerësim {_eta_range(v, target_progress)} larg; {_sentence(v)}. "
                 f"Dil drejt stacionit.{nxt}"
-                + (("\n" + traffic_note(vehicles, target_key))
-                   if traffic_note(vehicles, target_key) else "")
+                + (("\n" + _tnote) if (_tnote := traffic_note(
+                    vehicles, target_key)) else "")
                 + ("\n⚡ Sot vjen më herët se zakonisht — dil menjëherë."
                    if target_key == "lakeview" and eta <= 4 else ""),
                 ("Autobusi po vjen. Dil tani." if eta <= 2 else

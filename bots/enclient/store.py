@@ -93,8 +93,25 @@ from datetime import datetime, timedelta, timezone
 try:
     from zoneinfo import ZoneInfo
     TIRANA = ZoneInfo("Europe/Tirane")
-except Exception:  # pa tzdata — përafërsi fikse
-    TIRANA = timezone(timedelta(hours=2))
+except Exception:  # pa tzdata — rregulli EU DST (jo +2 fiks)
+    class _TiranaFallback(timezone):
+        def utcoffset(self, dt):
+            if dt is None:
+                return timedelta(hours=1)
+            utc = dt.replace(tzinfo=timezone.utc) - timedelta(hours=1)
+            def _last_sunday(year, month):
+                d = datetime(year, month, 28, 1, tzinfo=timezone.utc)
+                while d.month == month:
+                    d += timedelta(days=1)
+                d -= timedelta(days=1)
+                return d - timedelta(days=(d.weekday() + 1) % 7)
+            dst = _last_sunday(utc.year, 3) <= utc < _last_sunday(utc.year, 10)
+            return timedelta(hours=2 if dst else 1)
+        def dst(self, dt):
+            return self.utcoffset(dt) - timedelta(hours=1)
+        def tzname(self, dt):
+            return "CEST" if self.utcoffset(dt) == timedelta(hours=2) else "CET"
+    TIRANA = _TiranaFallback(timedelta(hours=1))
 
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # pa 0/O/1/I — pa keqkuptime
 
@@ -190,6 +207,9 @@ class Store:
         cutoff = (now_utc().date() - timedelta(days=2)).isoformat()
         daily = self._data.get("daily") or {}
         for uid in list(daily):
+            if not isinstance(daily[uid], dict):
+                del daily[uid]
+                continue
             for day in list(daily[uid]):
                 if day < cutoff:
                     del daily[uid][day]
@@ -204,12 +224,16 @@ class Store:
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self._data, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())  # restart/prerje rryme nuk e lë bosh
         os.replace(tmp, self.path)
 
     # ---------- numëruesit ditorë (anti-spam) ----------
     @staticmethod
     def _day_key(at: datetime = None) -> str:
-        return (at or now_utc()).date().isoformat()
+        # Dita kalendarike e Tiranës (jo UTC: limitet ditore resetohen
+        # në mesnatën lokale, jo në 01:00/02:00)
+        return (at or now_utc()).astimezone(TIRANA).date().isoformat()
 
     def count_today(self, user_id: int, kind: str, at: datetime = None) -> int:
         with self._lock:
@@ -848,6 +872,16 @@ class Store:
             if rec is None:
                 return False
             rec["expiry_reminded_for"] = rec.get("expires_at")
+            self._save()
+            return True
+
+    def clear_expiry_reminded(self, user_id: int) -> bool:
+        """Kthen flamurin e kujtesës së skadimit (dërgimi dështoi)."""
+        with self._lock:
+            rec = self._data["clients"].get(str(user_id))
+            if rec is None:
+                return False
+            rec.pop("expiry_reminded_for", None)
             self._save()
             return True
 
